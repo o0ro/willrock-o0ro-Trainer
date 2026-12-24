@@ -1,0 +1,113 @@
+# Will Rock Trainer
+
+In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, aimbot, spawning, level select and profiles, all in a menu you open with **F5**. It is a single `ddraw.dll` next to the game's EXE; no game files are changed.
+
+> **Not for speedruns.** The overlay shows "NOT FOR RUNS" on purpose. The trainer is meant for practice and for fun in single player, not for runs and not for online games.
+
+## Contents
+
+- [Installation](#installation) · [Usage](#usage) · [Functions](#functions) · [Keys](#keys)
+- [Files](#files) · [Compatibility](#compatibility) · [Build](#build) · [Changelog](#changelog) · [License](#license)
+
+## Installation
+
+1. Download the ZIP from the [latest release](../../releases/latest).
+2. Extract `ddraw.dll` into the game's `bin` folder, next to `WillRock.exe`. If there already is a `ddraw.dll`, make a backup of it first.
+3. Start the game and press **F5**.
+
+The trainer starts in German. To switch: F5 > **Einstellungen** > **Sprache / Language**. The choice is saved.
+
+**Uninstall:** delete `bin\ddraw.dll` and the folder `bin\wrtrainer\`.
+
+## Usage
+
+- **F5** opens and closes the menu. The categories are on the left, their functions on the right with value and key.
+- **Mouse:** left click = switch, run or drag a slider; right click = back, or one step down on sliders and selections.
+- **Keyboard:** arrows = row and value, Enter = run, Page Up / Page Down = category, Backspace = back, Esc = close.
+- **Settings** has the menu size (automatic or 80–200 %) and the position of the small HUD.
+
+## Functions
+
+| Category | Functions |
+| --- | --- |
+| Player | God mode, infinite ammo, infinite power-ups; give all weapons, armor, power-ups, gold; change skin, suicide |
+| Movement | Run speed, jump height, game speed 0.1x–3x, fly/noclip, teleport to the crosshair, save/load position |
+| Combat & aimbot | Damage to enemies x1–x10, freeze enemies, kill all enemies; aimbot with radius and speed, only takes visible targets |
+| ESP | Boxes around enemies and items with adjustable range, dead enemies, box editor |
+| Spawning | Normal enemies, large enemies and bosses, health, armor, gold, weapons, ammo, power-ups |
+| Levels | All chapters and the multiplayer maps |
+| Profiles | Save settings, load them automatically in a level or at game start |
+| Settings | Language, menu size, small HUD (6 positions), keys |
+
+The trainer also fixes a crash of the game: the load menu no longer crashes on a savegame that has no preview picture.
+
+## Keys
+
+All keys can be changed in the menu: **Settings** > **Change keys**. Click a function and press the new key (also with Shift or Ctrl); right click removes the key. An orange "!" means that the game or the graphics mod already uses it.
+
+| Default key | Function |
+| --- | --- |
+| F5 | Menu |
+| F3 | Small HUD on/off |
+| F4 | Write a memory dump (for bug reports) |
+| F7 | Teleport to the crosshair |
+| F8 | Game speed on/off |
+| F11 / Shift+F11 | Spawn the last enemy / item again |
+| Num 1 | God mode |
+| Num 2 | Infinite ammo |
+| Num 3 | All weapons |
+| Num 4 | Armor 100 |
+| Num 5 | Give power-ups |
+| Num 6 | Infinite power-ups |
+| Num * | +500 gold |
+| Num 8 | Run speed |
+| Num 0 | Jump height |
+| Num - | Fly/noclip (WASD, Space up, C down, Shift fast) |
+| Num 7 / Num 9 | Save / load position |
+| Num + | ESP: enemy boxes |
+| Num . | Aimbot |
+
+The game's own debug keys, also listed in the menu: Alt+1 freeze enemies, Alt+5 change skin, Alt+6 kill all enemies, Alt+8 suicide.
+
+## Files
+
+The trainer creates the folder `bin\wrtrainer\`:
+
+| File | Content |
+| --- | --- |
+| `wrt_settings.cfg` | Language, menu size, HUD position |
+| `wrt_keys.cfg` | Own keys (delete the file = default keys) |
+| `wrt_profiles.cfg` | Profiles |
+| `wrt_boxes.cfg` | ESP box sizes |
+| `wrt_log.txt` | Log (in German); please attach it to bug reports |
+
+## Compatibility
+
+The trainer uses fixed memory addresses, so it only works with the EXE it was made for:
+
+- `WillRock.exe`, 2,584,576 bytes
+- SHA-256 `7ef350b294ec0ac87cbcf04b193f1a96e6c598baeff62ec572cb1b5b13cd31b7`
+
+## Build
+
+Needs [LLVM for Windows](https://github.com/llvm/llvm-project/releases) and Git Bash. No Windows SDK, no C runtime.
+
+```sh
+sh build.sh
+```
+
+Output: `build/ddraw.dll`.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+© 2026 [**o0ro**](https://github.com/o0ro) – [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+- You may share and modify this work **with credit to [o0ro](https://github.com/o0ro)** and a link to this repository.
+- **No commercial use.**
+- Modified versions must use the same license.
+
+"Will Rock" and all game files belong to their respective owners. This repository contains no original game files.
