@@ -1,3 +1,5 @@
+![Will Rock Trainer](screenshots/banner.jpg)
+
 # Will Rock Trainer
 
 In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, aimbot, spawning, level select and profiles, all in a menu you open with **F5**. It is a single `ddraw.dll` next to the game's EXE; no game files are changed.
@@ -6,8 +8,38 @@ In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, 
 
 ## Contents
 
-- [Installation](#installation) · [Usage](#usage) · [Functions](#functions) · [Keys](#keys)
+- [Screenshots](#screenshots) · [Installation](#installation) · [Usage](#usage) · [Functions](#functions) · [Keys](#keys)
 - [Files](#files) · [Compatibility](#compatibility) · [Build](#build) · [Changelog](#changelog) · [License](#license)
+
+## Screenshots
+
+**Spawned boss, ESP and small HUD (top right)**
+
+![Spawned Zeus with ESP box and the small HUD of the trainer](screenshots/willrock_trainer_boss.jpg)
+
+**ESP: name, health and distance; the circle is the aimbot radius**
+
+<p>
+<img src="screenshots/willrock_trainer_esp.jpg" width="49%" alt="ESP boxes around two cyclopes">
+<img src="screenshots/willrock_trainer_esp_group.jpg" width="49%" alt="ESP boxes around a group of satyrs">
+</p>
+
+**Menu (F5)**
+
+<p>
+<img src="screenshots/willrock_trainer_menu_player.png" width="49%" alt="Menu: Player">
+<img src="screenshots/willrock_trainer_menu_movement.png" width="49%" alt="Menu: Movement">
+<img src="screenshots/willrock_trainer_menu_combat.png" width="49%" alt="Menu: Combat and aimbot">
+<img src="screenshots/willrock_trainer_menu_esp.png" width="49%" alt="Menu: ESP">
+<img src="screenshots/willrock_trainer_menu_spawning.png" width="49%" alt="Menu: Spawning">
+<img src="screenshots/willrock_trainer_menu_levels.png" width="49%" alt="Menu: Levels">
+<img src="screenshots/willrock_trainer_menu_profiles.png" width="49%" alt="Menu: Profiles">
+<img src="screenshots/willrock_trainer_menu_settings.png" width="49%" alt="Menu: Settings">
+</p>
+
+**Small HUD (F3)**
+
+![Small HUD with the active functions](screenshots/willrock_trainer_small_hud.png)
 
 ## Installation
 
