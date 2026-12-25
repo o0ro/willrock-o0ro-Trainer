@@ -1,5 +1,12 @@
 /*
  * Will Rock Speedrun Trainer - ddraw.dll proxy
+ * v2.25: radar (enemies red, items yellow, secrets light blue, triangle = higher / lower), arrow to the nearest enemy,
+ *        enemy counter, ESP for secrets (page "ESP"); level statistics in the small HUD: time, run speed, kills, secrets,
+ *        gold; difficulty can be changed while playing (page "Combat & aimbot"); arena waves: growing waves of enemies
+ *        around the player, with supplies (page "Spawning", single player only); 9 saved positions per level, kept in
+ *        wrt_positions.cfg. Settings of all this are saved in wrt_settings.cfg, the ESP for secrets in the profiles, the
+ *        difficulty not at all. The trainer rests while the photo mode of the graphics mod runs; fly mode does not move
+ *        the player while the game is paused.
  * v2.24: mouse buttons 3-5 (wheel click, side buttons) really work as keys: the game takes the mouse exclusively, so Windows
  *        reports no buttons; they are now read from the game's DirectInput mouse (asked for 8 instead of 4 buttons).
  * v2.23: menu rebuilt: fixed-size panel with a category list on the left (no main page any more), columns name / value /
@@ -123,11 +130,12 @@ typedef void*          HANDLE;
 #define WINAPI __stdcall
 #define IMP __declspec(dllimport)
 #define NULL ((void*)0)
-#define TITLE "WILL ROCK TRAINER v2.24 - NOT FOR RUNS"
+#define TITLE "WILL ROCK TRAINER v2.25 - NOT FOR RUNS"
 
 /* ---- kernel32 ---- */
 IMP void*  WINAPI LoadLibraryA(const char*);
 IMP void*  WINAPI GetModuleHandleA(const char*);
+IMP u32    WINAPI GetModuleFileNameA(void*, char*, u32);
 IMP void*  WINAPI GetProcAddress(void*, const char*);
 IMP u32    WINAPI GetSystemDirectoryA(char*, u32);
 IMP BOOL   WINAPI VirtualProtect(void*, u32, u32, u32*);
@@ -192,11 +200,14 @@ int _fltused = 0;
 #define ADDR_WORLD_P      0x0098E81Cu   /* -> scene world (instance list) */
 #define FN_FIND_INSTANCE  0x004E6D90u   /* thiscall(world, name) -> instance ('AINS'), name at +0x18, ret 4 */
 #define FN_CREATE_INST    0x004E6620u   /* thiscall(world, tpl, transformRec, -1) -> instance, ret 0xC */
-#define FN_CREATE_ENTITY  0x00507EA0u   /* fastcall(ecx=className, edx=instance, 0, 0) -> !=0 ok, ret 8 */
+#define FN_CREATE_ENTITY  0x00507EA0u   /* fastcall(ecx=className, edx=instance, 0, 0) -> entity, 0 = failed, ret 8 */
 #define FN_DELETE_INST    0x004E6CD0u   /* thiscall(world, instance), ret 4 */
-#define ADDR_CAMERA_P     0x0098E828u   /* -> main camera (read only): +0x150 vertical FOV in degrees */
+#define ADDR_CAMERA_P     0x0098E828u   /* -> main camera (read only): +0x30 position, +0x150 vertical FOV in degrees */
 #define FN_LINE_OF_SIGHT  0x004DEFD0u   /* thiscall(world, from, to, flags, filter, hit) -> 1 = free, ret 0x14 */
 #define LOS_FILTER_VT     0x005FA0E0u   /* vtable of the game's object filter for ray tests */
+#define ADDR_STATS_P      0x006500D0u   /* -> level statistics (read only, see levelStat), 0 while the game shuts down */
+#define ADDR_SECRETS_P    0x0064FFBCu   /* -> list of the secret zones (read only, see secretsCollect), may be 0 */
+#define SECRET_VT         0x006064ECu   /* vtable of the volume in a secret zone */
 #define ENT_TAG_NPC       0x244E5043u   /* '$NPC' at +0x14 */
 #define NPC_HEALTH_OFS    0xD0          /* float, same base class as player */
 #define ENT_TAG_ITEM      0x2449544Du   /* '$ITM' */
@@ -217,6 +228,7 @@ int _fltused = 0;
 #define PLR_WEAPONS_OFS   0x1AF         /* -> Weapon*[11] */
 #define PLR_ARMOR_OFS     0x203         /* float */
 #define PLR_GOLD_OFS      0x207         /* float */
+#define PLR_STATIDX_OFS   0x21F         /* int: number of the player in the level statistics */
 #define PLR_POWERUP_OFS   0x223         /* 3 x {int state, float timer} */
 #define PLR_VEL_OFS       0x277         /* float[3] velocity */
 #define PLR_FALL_OFS      0x28F         /* float: fall accumulator */
@@ -400,9 +412,19 @@ static const char* g_aimModeTxt[] = { "AUS", "beim Schiessen", "immer" };
 static const char* g_aimModeEn[]  = { "OFF", "while firing", "always" };
 static float g_spawnN = 1.0f, g_itemN = 1.0f;
 static float g_rangeNpc = 1000.0f, g_rangeItem = 60.0f;   /* ESP draw distance (m), 1000 = unlimited */
-static int   g_posSaved;
-static float g_savedPos[3], g_savedMat[16];
-static char  g_savedLevel[128];
+static int   g_radar, g_radarItems, g_arrow, g_enemyCnt;  /* overview: radar, its items, arrow to the nearest enemy, enemies in the compact HUD */
+static float g_radarRange = 50.0f, g_radarSize = 22.0f;   /* m; diameter in % of the screen height */
+static int   g_radarPos;                /* 0 top right, 1 top left, 2 bottom right, 3 bottom left */
+#define NRADARPOS 4
+static const char* g_radarPosDe[NRADARPOS] = { "oben rechts", "oben links", "unten rechts", "unten links" };
+static const char* g_radarPosEn[NRADARPOS] = { "top right", "top left", "bottom right", "bottom left" };
+static int   g_waveOn, g_waveBig = 1, g_waveSup = 1;      /* arena waves: running, large enemies, supplies */
+static float g_waveN = 4.0f, g_waveAdd = 2.0f, g_waveGap = 8.0f;   /* enemies in wave 1, more per wave, pause (s) */
+static int   g_hudStats;                /* level statistics in the compact HUD */
+static int   g_secrets, g_secFound;     /* ESP: secrets; also the ones already found */
+static int   g_photo;                   /* photo mode of the graphics mod runs (photoTick): the trainer rests */
+static int   g_posJump;                 /* the trainer has just put the player somewhere else (speedTick) */
+static u32   g_setDirty;                /* time of the last slider change that is not in wrt_settings.cfg yet, 0 = none */
 static char  g_curLevel[128];
 static float g_flyPos[3];
 static int   g_flyInit;
@@ -629,6 +651,7 @@ static int teleportToInstance(const char* name) {
     pos[0] = m[12]; pos[1] = m[13] + 0.1f; pos[2] = m[14];
     setPlayerPos(p, pos);
     for (k = 0; k < 3; k++) { F(p, PLR_VEL_OFS + 4 * k) = 0.0f; g_flyPos[k] = pos[k]; }
+    g_posJump = 1;
     pm = nodeMatrix(p);
     fx = m[8]; fz = m[10]; len = fx * fx + fz * fz;
     if (pm && len > 0.0001f) {
@@ -688,31 +711,22 @@ typedef int   (__fastcall *PFN_CreateEnt)(const char* cls, void* inst, int a, in
 typedef void  (__thiscall *PFN_DeleteInst)(void* world, void* inst);
 static u8 g_spawnRec[0x96];
 
-static void spawnObj(const void* stv, float side, const char* label) {
-    const char* tplName = ((const SpawnType*)stv)->tpl;
-    const char* forced = ((const SpawnType*)stv)->cls;
-    float dist = ((const SpawnType*)stv)->dist;
-    float yoff = ((const SpawnType*)stv)->yoff;
-    u8* p = player();
-    float* pm;
+/* template -> instance "wrt_spawn_<g_spawnCount>" -> entity at pos, looking along the unit vector (gx, gz).
+   Returns the entity and the class that worked, NULL = failed (reason in g_msg). */
+static u8* spawnAt(const char* tplName, const char* forced, const float* pos, float gx, float gz, const char** used) {
     void* gs; void* world; void* tpl; void* inst;
     const char* cls;
-    float m[16], fx, fz, len, pos[3];
+    float m[16];
     char nm[32], t[12];
-    int i;
-    if (!p || !(pm = nodeMatrix(p))) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
-    if (IsBadReadPtr((void*)ADDR_GAMESTATE_P, 4) || !(gs = *(void**)ADDR_GAMESTATE_P)) { s_cpy(g_msg, TR("Spawn: Spielzustand fehlt", "Spawn: game state missing")); return; }
-    if (IsBadReadPtr((void*)ADDR_WORLD_P, 4) || !(world = *(void**)ADDR_WORLD_P)) { s_cpy(g_msg, TR("Spawn: World fehlt", "Spawn: world missing")); return; }
+    int i, ent = 0;
+    if (IsBadReadPtr((void*)ADDR_GAMESTATE_P, 4) || !(gs = *(void**)ADDR_GAMESTATE_P)) { s_cpy(g_msg, TR("Spawn: Spielzustand fehlt", "Spawn: game state missing")); return NULL; }
+    if (IsBadReadPtr((void*)ADDR_WORLD_P, 4) || !(world = *(void**)ADDR_WORLD_P)) { s_cpy(g_msg, TR("Spawn: World fehlt", "Spawn: world missing")); return NULL; }
     tpl = ((PFN_LoadTpl)(*(void***)gs)[9])(gs, tplName);            /* GS vtable+0x24 */
-    if (!tpl || IsBadReadPtr(tpl, 0x84)) { s_cpy(g_msg, TR("Vorlage nicht ladbar: ", "Cannot load template: ")); s_cat(g_msg, tplName); return; }
-    /* position 3 m in front (horizontal), facing the player */
-    fx = pm[8]; fz = pm[10]; len = fx * fx + fz * fz;
-    if (len < 0.0001f) { fx = 0; fz = 1; } else { float r; __asm__("fsqrt" : "=t"(r) : "0"(len)); fx /= r; fz /= r; }
-    pos[0] = pm[12] + fx * dist + fz * side; pos[1] = pm[13] + 0.2f + yoff; pos[2] = pm[14] + fz * dist - fx * side;
+    if (!tpl || IsBadReadPtr(tpl, 0x84)) { s_cpy(g_msg, TR("Vorlage nicht ladbar: ", "Cannot load template: ")); s_cat(g_msg, tplName); return NULL; }
     for (i = 0; i < 16; i++) m[i] = 0;
-    m[0] = -fz; m[2] = fx;                   /* right = (cos y, 0, -sin y) for forward (sin y, 0, cos y) = (-fx, 0, -fz) */
+    m[0] = gz; m[2] = -gx;                   /* right = (cos y, 0, -sin y) for forward (sin y, 0, cos y) */
     m[5] = 1;
-    m[8] = -fx; m[10] = -fz;                 /* forward: towards the player */
+    m[8] = gx; m[10] = gz;
     m[12] = pos[0]; m[13] = pos[1]; m[14] = pos[2]; m[15] = 1;
     memset(g_spawnRec, 0, sizeof(g_spawnRec));
     *(float*)(g_spawnRec + 0) = 1.0f; *(float*)(g_spawnRec + 4) = 1.0f; *(float*)(g_spawnRec + 8) = 1.0f;
@@ -721,32 +735,53 @@ static void spawnObj(const void* stv, float side, const char* label) {
     s_cpy(nm, "wrt_spawn_"); s_dec(t, (u32)++g_spawnCount); s_cat(nm, t);
     memcpy(g_spawnRec + 0x52, nm, s_len(nm) + 1);
     inst = ((PFN_CreateInst)FN_CREATE_INST)(world, tpl, g_spawnRec, -1);
-    if (!inst) { s_cpy(g_msg, TR("Spawn: Instanz fehlgeschlagen (Pool voll?)", "Spawn: instance failed (pool full?)")); return; }
+    if (!inst) { s_cpy(g_msg, TR("Spawn: Instanz fehlgeschlagen (Pool voll?)", "Spawn: instance failed (pool full?)")); return NULL; }
     {   /* class candidates: forced -> template default (+0x44) -> template name; never the inert "dynamic" */
         const char* cand[3];
-        int nc = 0, ok = 0;
+        int nc = 0;
         const char* def = (const char*)tpl + 0x44;
         if (forced) cand[nc++] = forced;
         if (!IsBadReadPtr(def, 4) && def[0]) cand[nc++] = def;
         cand[nc++] = tplName;
-        for (i = 0; i < nc && !ok; i++) { cls = cand[i]; ok = ((PFN_CreateEnt)FN_CREATE_ENTITY)(cls, inst, 0, 0); }
-        if (!ok) {
+        for (i = 0; i < nc && !ent; i++) { cls = cand[i]; ent = ((PFN_CreateEnt)FN_CREATE_ENTITY)(cls, inst, 0, 0); }
+        if (!ent) {
             ((PFN_DeleteInst)FN_DELETE_INST)(world, inst);
             s_cpy(g_msg, TR("Spawn: Entity fehlgeschlagen (", "Spawn: entity failed (")); s_cat(g_msg, cand[0]); s_cat(g_msg, ")");
-            return;
+            return NULL;
         }
     }
     g_cacheFrame = 0;                        /* refresh ESP list */
+    if (used) *used = cls;
+    return (u8*)ent;
+}
+/* place for a new object: dist m in front of the player (horizontal), "side" m beside that line, facing the player */
+static int spawnFront(const SpawnType* st, float side, float* pos, float* gx, float* gz) {
+    u8* p = player();
+    float* pm;
+    float fx, fz, len;
+    if (!p || !(pm = nodeMatrix(p))) return 0;
+    fx = pm[8]; fz = pm[10]; len = fx * fx + fz * fz;
+    if (len < 0.0001f) { fx = 0; fz = 1; } else { float r; __asm__("fsqrt" : "=t"(r) : "0"(len)); fx /= r; fz /= r; }
+    pos[0] = pm[12] + fx * st->dist + fz * side; pos[1] = pm[13] + 0.2f + st->yoff; pos[2] = pm[14] + fz * st->dist - fx * side;
+    *gx = -fx; *gz = -fz;
+    return 1;
+}
+static void spawnObj(const SpawnType* st, float side, const char* label) {
+    const char* cls;
+    float pos[3], gx, gz;
+    if (!spawnFront(st, side, pos, &gx, &gz)) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
+    if (!spawnAt(st->tpl, st->cls, pos, gx, gz, &cls)) return;
     s_cpy(g_msg, TR("Gespawnt: ", "Spawned: ")); s_cat(g_msg, label); s_cat(g_msg, " ("); s_cat(g_msg, cls); s_cat(g_msg, ")");
 }
 
 static void spawnEnemy(const void* stv, float side) {
     spawnObj(stv, side, spawnLabel((int)((const SpawnType*)stv - g_spawnTypes)));
 }
+static const char* itemClass(const char* tpl) { return s_eq(tpl, "item_gold") ? NULL : "item"; }      /* item_gold has its own default class */
 static void spawnItem(int idx, float side) {
     SpawnType st;
     st.tpl = g_itemTypes[idx].tpl;
-    st.cls = s_eq(st.tpl, "item_gold") ? NULL : "item";   /* item_gold has its own default class */ st.label = g_itemTypes[idx].de; st.dist = 2.5f; st.yoff = 0.3f;
+    st.cls = itemClass(st.tpl); st.label = g_itemTypes[idx].de; st.dist = 2.5f; st.yoff = 0.3f;
     spawnObj(&st, side, itemTypeLabel(idx));
 }
 
@@ -827,7 +862,7 @@ static void patchSavePicture(void) {
    power-up sets that factor to 0.25, so it is left alone: the "fld" at 0x510ADC goes through a stub that also
    multiplies by g_timeMul (= slider value, 1 while a game menu is open). */
 #define CODE_TIME_FLD     0x00510ADCu    /* D9 05 E8 54 63 00  fld [0x6354E8] */
-#define ADDR_GAME_STATE   0x0098E824u    /* flags: 0x1000 = in menu */
+#define ADDR_GAME_STATE   0x0098E824u    /* flags: 0x1000 = in menu, 0x4000 = paused (single player) */
 static float g_timeScale = 1.0f, g_timeLast = 0.3f, g_timeMul = 1.0f;
 static u8    g_timeStub[20];
 static int   g_timePatched;              /* 1 ok, -1 bytes did not match */
@@ -847,10 +882,13 @@ static void patchTime(void) {
     g_timePatched = 1;
     logEv("Spieltempo-Patch installiert", NOVAL);
 }
-static void timeTick(void) {             /* every frame */
-    int menu = !IsBadReadPtr((void*)ADDR_GAME_STATE, 4) && (*(u32*)ADDR_GAME_STATE & 0x1000);
-    g_timeMul = menu ? 1.0f : g_timeScale;
+static int inGameMenu(void) { return !IsBadReadPtr((void*)ADDR_GAME_STATE, 4) && (*(u32*)ADDR_GAME_STATE & 0x1000); }
+static int gamePaused(void) { return !IsBadReadPtr((void*)ADDR_GAME_STATE, 4) && (*(u32*)ADDR_GAME_STATE & 0x4000); }      /* the frame time runs on */
+static int singlePlayer(void) {
+    u8* ng;
+    return !IsBadReadPtr((void*)ADDR_NETGAME_P, 4) && (ng = *(u8**)ADDR_NETGAME_P) && !IsBadReadPtr(ng + 0x28, 4) && *(int*)(ng + 0x28) == 1;
 }
+static void timeTick(void) { g_timeMul = inGameMenu() ? 1.0f : g_timeScale; }             /* every frame */
 
 /* ---- difficulty: new game writes [Multiplayer] Difficulty 0/1/2 (0x49F2AA, codes EASY/NORM/HARD),
    the game options object [0x64FF5C] keeps it at +0xAC (read 0x4A6E28) ---- */
@@ -860,13 +898,119 @@ static int difficulty(void) {
     if (IsBadReadPtr((void*)ADDR_GAMEOPT_P, 4) || !(o = *(u8**)ADDR_GAMEOPT_P) || IsBadReadPtr(o + 0xAC, 4)) return -1;
     return *(int*)(o + 0xAC);
 }
-static const char* difficultyName(void) {
-    switch (difficulty()) {
+static const char* diffName(int d) {
+    switch (d) {
     case 0: return TR("Will Win (leicht)", "Will Win (easy)");
     case 1: return TR("Will Play (normal)", "Will Play (normal)");
     case 2: return TR("Will Die (schwer)", "Will Die (hard)");
     }
     return "?";
+}
+static const char* difficultyName(void) { return diffName(difficulty()); }
+
+/* own choice (single player only, not saved): written to the same three places as in 0x4A6CE0. The game runs that function for a
+   new game and for a loaded savegame, then the choice is written again (diffStart, diffTick). Spawners read the share of enemies when they are loaded. */
+#define ADDR_DIFF_SHARE   0x0063721Cu    /* float: 0.6 = easy, otherwise 1; the game itself never puts the 1 back */
+#define ADDR_AIMGR_P      0x009A8C78u    /* -> manager of the enemies, +0x34C bit 2 = hard (0x552050) */
+static int g_diffWish = -1;              /* 0..2, -1 = as the game */
+static int g_diffGame;                   /* value of the game that ours has replaced */
+static int diffWrite(int d) {            /* 0 = not possible now, nothing changed */
+    u8* a;
+    if (d < 0 || d > 2 || difficulty() < 0 || IsBadReadPtr((void*)ADDR_DIFF_SHARE, 4)) return 0;
+    if (IsBadReadPtr((void*)ADDR_AIMGR_P, 4) || !(a = *(u8**)ADDR_AIMGR_P) || IsBadReadPtr(a + 0x34C, 4)) return 0;
+    *(int*)(*(u8**)ADDR_GAMEOPT_P + 0xAC) = d;
+    *(float*)ADDR_DIFF_SHARE = d ? 1.0f : 0.6f;
+    if (d == 2) *(u32*)(a + 0x34C) |= 2; else *(u32*)(a + 0x34C) &= ~2u;
+    return 1;
+}
+/* The game sets the difficulty in 0x4A6CE0 (called once, at 0x4A6097) for every level start. The call goes through diffStart: the
+   value of the game is known even if it equals our choice, and ours is there before the level loads its spawners. Installed with
+   the first choice, only passes through without one. */
+#define CODE_DIFF_CALL    0x004A6097u
+#define FN_DIFF_START     0x004A6CE0u
+static void __fastcall diffStart(void* o) {
+    int d;
+    ((void (__fastcall*)(void*))FN_DIFF_START)(o);
+    if (g_diffWish < 0 || !singlePlayer() || (d = difficulty()) < 0 || d > 2) return;
+    g_diffGame = d;
+    diffWrite(g_diffWish);               /* no manager of the enemies yet: diffTick writes it later */
+}
+static void patchDiff(void) {
+    static const u8 k[5] = { 0xE8, 0x44, 0x0C, 0x00, 0x00 };
+    static int done;
+    u8* a = (u8*)CODE_DIFF_CALL;
+    u32 old; int i;
+    if (done) return;
+    done = 1;
+    if (IsBadReadPtr(a, 5)) return;
+    for (i = 0; i < 5; i++) if (a[i] != k[i]) { logEv("Schwierigkeit-Patch: Bytes passen nicht", NOVAL); return; }
+    VirtualProtect(a, 5, 0x40, &old); putRel(a, 0xE8, (u32)diffStart); VirtualProtect(a, 5, old, &old);
+    logEv("Schwierigkeit-Patch installiert", NOVAL);
+}
+static void diffTick(void) {             /* every frame while there is a choice */
+    int d = difficulty();
+    if (d == g_diffWish || d < 0 || d > 2 || !singlePlayer()) return;
+    if (diffWrite(g_diffWish)) g_diffGame = d;
+}
+static void diffCycle(int dir) {
+    int d = difficulty(), to = (g_diffWish + 1 + dir + 4) % 4 - 1;         /* as the game, easy, normal, hard */
+    if (d < 0 || d > 2 || !singlePlayer()) { s_cpy(g_msg, TR("Schwierigkeit: nur in einem Einzelspieler-Spiel", "Difficulty: only in a single player game")); return; }
+    if (g_diffWish < 0) g_diffGame = d;
+    if (!diffWrite(to < 0 ? g_diffGame : to)) { s_cpy(g_msg, TR("Schwierigkeit: hier nicht moeglich", "Difficulty: not possible here")); return; }
+    g_diffWish = to;
+    if (to >= 0) patchDiff();
+    s_cpy(g_msg, TR("Schwierigkeit: ", "Difficulty: "));
+    if (to < 0) s_cat(g_msg, TR("wie Spiel, ", "as the game, "));
+    s_cat(g_msg, difficultyName());
+}
+
+/* ---- level statistics ----
+   [0x6500D0] -> object with the totals; +0x120 / +0x124 = number of players / table with 0x204 bytes per player. Each value has two
+   parts, this section of the level and the ones before (kills 0x4AEB70, secrets 0x4AEC20, gold 0x4AECD0). The trainer reads them
+   itself, those functions may send messages. */
+typedef struct { int kill[2], secret[2]; float gold[2]; } LevelStat;       /* [0] reached, [1] there are in the level */
+static u8* statsObj(void) {
+    u8* st;
+    return !IsBadReadPtr((void*)ADDR_STATS_P, 4) && (st = *(u8**)ADDR_STATS_P) && !IsBadReadPtr(st, 0x128) ? st : NULL;
+}
+static int levelTime(const u8* st, float* t) {                 /* seconds played in this level, 0 = no sensible value */
+    *t = F(st, 0xAC) + F(st, 0xF0);
+    return *t >= 0.0f && *t < 360000.0f;
+}
+static int levelStat(const u8* st, const u8* p, LevelStat* q) {
+    int i = *(int*)(p + PLR_STATIDX_OFS), n = *(int*)(st + 0x120), k;
+    const u8* s = *(const u8**)(st + 0x124);
+    if (i < 0 || i >= n || n > 256 || !s || IsBadReadPtr(s + i * 0x204, 0x204)) return 0;
+    s += i * 0x204;
+    q->kill[0]   = *(int*)(s + 0x12C) + *(int*)(s + 0x5C); q->kill[1]   = *(int*)(st + 0xDC) + *(int*)(st + 0x98);
+    q->secret[0] = *(int*)(s + 0x148) + *(int*)(s + 0x78); q->secret[1] = *(int*)(st + 0xE0) + *(int*)(st + 0x9C);
+    q->gold[0]   = F(s, 0x144) + F(s, 0x74);               q->gold[1]   = F(st, 0xEC) + F(st, 0xA8);
+    for (k = 0; k < 2; k++) {
+        if (q->kill[k] < 0 || q->kill[k] > 999999 || q->secret[k] < 0 || q->secret[k] > 999999) return 0;
+        if (!(q->gold[k] >= 0.0f && q->gold[k] < 10000000.0f)) return 0;
+    }
+    return 1;
+}
+
+/* run speed: horizontal way per game time, a new value every quarter of a second. Teleports do not count: the trainer marks its own
+   ones, those of the game are longer than any real step. */
+static float g_runSpeed;
+static void speedTick(void) {                /* every frame while the compact HUD shows it */
+    static u8* lastP; static u32 lastF;
+    static float x, z, way, time;
+    u8* p = player();
+    float* m = p ? nodeMatrix(p) : NULL;
+    float dt, d;
+    int jump = g_posJump || p != lastP || g_frame - lastF != 1;
+    if (!m || inGameMenu() || gamePaused() || g_photo || IsBadReadPtr((void*)ADDR_FRAME_DT, 4)) return;
+    dt = *(float*)ADDR_FRAME_DT;
+    d = f_sqrt((m[12] - x) * (m[12] - x) + (m[14] - z) * (m[14] - z));
+    x = m[12]; z = m[14]; lastP = p; lastF = g_frame; g_posJump = 0;
+    if (jump || !(dt > 0.0f && dt < 1.0f) || !(d < (g_fly ? 1000.0f : 1.0f + 200.0f * dt))) return;
+    way += d; time += dt;
+    if (time < 0.25f) return;
+    g_runSpeed = way / time;
+    way = time = 0;
 }
 
 /* ---------------- timer ---------------- */
@@ -1014,12 +1158,15 @@ static int pageCat(int pg) { while (g_pageParent[pg] != pg) pg = g_pageParent[pg
 enum { T_TOGGLE, T_ACTION, T_CYCLE, T_SLIDER, T_PAGE, T_HEADER, T_HIDDEN };
 enum {
     M_H_ON, M_GOD, M_AMMO, M_PU_INF, M_H_NOW, M_WEAPONS, M_ARMOR, M_PU_GIVE, M_GOLD, M_H_MISC, M_SKIN, M_SUICIDE,
-    M_H_SPEED, M_SPEED, M_JUMP, M_TIME, M_FLY, M_H_POS, M_TELE, M_SAVEPOS, M_LOADPOS,
-    M_H_ENEMY, M_DAMAGE, M_FREEZE, M_KILLALL, M_H_AIM, M_AIM, M_AIMFOV, M_AIMSMOOTH, M_AIMRANGE,
+    M_H_SPEED, M_SPEED, M_JUMP, M_TIME, M_FLY, M_H_POS, M_TELE, M_POSSLOT, M_SAVEPOS, M_LOADPOS,
+    M_H_ENEMY, M_DAMAGE, M_FREEZE, M_KILLALL, M_DIFF, M_H_AIM, M_AIM, M_AIMFOV, M_AIMSMOOTH, M_AIMRANGE,
     M_H_ESPN, M_ESP, M_ESPDEAD, M_RANGENPC, M_P_BOXES, M_H_ESPI, M_ESPITEMS, M_RANGEITEM,
+    M_H_SECRET, M_SECRETS, M_SECFOUND,
+    M_H_RADAR, M_RADAR, M_RADARRANGE, M_RADARSIZE, M_RADARPOS, M_RADARITEMS, M_ARROW, M_ENEMYCNT, M_STATS,
     M_BOX_TYPE, M_BOX_PICK, M_BOX_H, M_BOX_W, M_BOX_Y, M_BIRDFWD, M_BOX_SAVE, M_BOX_RESET,
     M_H_SPN, M_P_SPAWN_N, M_P_SPAWN_B, M_SPAWNAGAIN,
     M_H_SPI, M_P_ITEM_HP, M_P_ITEM_GOLD, M_P_ITEM_WPN, M_P_ITEM_AMMO, M_P_ITEM_MISC, M_ITEMAGAIN,
+    M_H_WAVE, M_WAVES, M_WAVEN, M_WAVEADD, M_WAVEGAP, M_WAVEBIG, M_WAVESUP,
     M_SPAWNCNT, M_ITEMCNT,
     M_PROF_SLOT, M_PROF_LOAD, M_PROF_SAVE, M_PROF_DEL, M_H_AUTO, M_PROF_LEVEL, M_PROF_START,
     M_LANG, M_MENUSIZE, M_HUD, M_HUDPOS, M_P_KEYS,
@@ -1050,6 +1197,7 @@ static const Item g_items[M_COUNT] = {
     [M_FLY]        = { PG_MOVE,    T_TOGGLE, VK_SUB,  "", "Fly / Noclip (WASD Space C)", "Fly / noclip (WASD Space C)", 0 },
     [M_H_POS]      = { PG_MOVE,    T_HEADER, 0,       "", "Position", "Position", 0 },
     [M_TELE]       = { PG_MOVE,    T_ACTION, 0x76,    "", "Teleport zum Fadenkreuz", "Teleport to crosshair", 0 },
+    [M_POSSLOT]    = { PG_MOVE,    T_CYCLE,  0,       "", "Positions-Platz", "Position slot", 0 },
     [M_SAVEPOS]    = { PG_MOVE,    T_ACTION, VK_NUM7, "", "Position speichern", "Save position", 0 },
     [M_LOADPOS]    = { PG_MOVE,    T_ACTION, VK_NUM9, "", "Position laden", "Load position", 0 },
 
@@ -1057,6 +1205,7 @@ static const Item g_items[M_COUNT] = {
     [M_DAMAGE]     = { PG_FIGHT,   T_SLIDER, 0,       "", "Schaden an Gegnern", "Damage to enemies", 0 },
     [M_FREEZE]     = { PG_FIGHT,   T_ACTION, 0,       "Alt+1", "Gegner einfrieren an/aus", "Freeze enemies on/off", 0 },
     [M_KILLALL]    = { PG_FIGHT,   T_ACTION, 0,       "Alt+6", "Alle Gegner toeten", "Kill all enemies", 0 },
+    [M_DIFF]       = { PG_FIGHT,   T_CYCLE,  0,       "", "Schwierigkeit", "Difficulty", 0 },
     [M_H_AIM]      = { PG_FIGHT,   T_HEADER, 0,       "", "Aimbot", "Aimbot", 0 },
     [M_AIM]        = { PG_FIGHT,   T_CYCLE,  0x6E,    "", "Aimbot", "Aimbot", 0 },
     [M_AIMFOV]     = { PG_FIGHT,   T_SLIDER, 0,       "", "Radius", "Radius", 0 },
@@ -1071,6 +1220,18 @@ static const Item g_items[M_COUNT] = {
     [M_H_ESPI]     = { PG_VIEW,    T_HEADER, 0,       "", "Items", "Items", 0 },
     [M_ESPITEMS]   = { PG_VIEW,    T_TOGGLE, 0,       "", "ESP: Items (gelb)", "ESP: items (yellow)", 0 },
     [M_RANGEITEM]  = { PG_VIEW,    T_SLIDER, 0,       "", "ESP-Reichweite Items", "ESP range items", 0 },
+    [M_H_SECRET]   = { PG_VIEW,    T_HEADER, 0,       "", "Geheimnisse", "Secrets", 0 },
+    [M_SECRETS]    = { PG_VIEW,    T_TOGGLE, 0,       "", "ESP: Geheimnisse", "ESP: secrets", 0 },
+    [M_SECFOUND]   = { PG_VIEW,    T_TOGGLE, 0,       "", "Gefundene auch zeigen", "Show found ones too", 0 },
+    [M_H_RADAR]    = { PG_VIEW,    T_HEADER, 0,       "", "Radar & Anzeige", "Radar & display", 0 },
+    [M_RADAR]      = { PG_VIEW,    T_TOGGLE, 0,       "", "Radar", "Radar", 0 },
+    [M_RADARRANGE] = { PG_VIEW,    T_SLIDER, 0,       "", "Radar-Reichweite", "Radar range", 0 },
+    [M_RADARSIZE]  = { PG_VIEW,    T_SLIDER, 0,       "", "Radar-Groesse", "Radar size", 0 },
+    [M_RADARPOS]   = { PG_VIEW,    T_CYCLE,  0,       "", "Radar-Ecke", "Radar corner", 0 },
+    [M_RADARITEMS] = { PG_VIEW,    T_TOGGLE, 0,       "", "Radar: Items zeigen", "Radar: show items", 0 },
+    [M_ARROW]      = { PG_VIEW,    T_TOGGLE, 0,       "", "Pfeil zum naechsten Gegner", "Arrow to the nearest enemy", 0 },
+    [M_ENEMYCNT]   = { PG_VIEW,    T_TOGGLE, 0,       "", "Gegnerzaehler im HUD", "Enemy counter in the HUD", 0 },
+    [M_STATS]      = { PG_VIEW,    T_TOGGLE, 0,       "", "Statistik im HUD", "Stats in HUD", 0 },
 
     [M_BOX_TYPE]   = { PG_BOXES,   T_CYCLE,  0,       "", "Gegner", "Enemy", 0 },
     [M_BOX_PICK]   = { PG_BOXES,   T_ACTION, 0,       "", "Gegner in der Bildmitte waehlen", "Pick the enemy at screen centre", 0 },
@@ -1092,6 +1253,13 @@ static const Item g_items[M_COUNT] = {
     [M_P_ITEM_AMMO]= { PG_SPAWN,   T_PAGE,   0,       "", "Munition", "Ammo", PG_ITEM_AMMO },
     [M_P_ITEM_MISC]= { PG_SPAWN,   T_PAGE,   0,       "", "Power-ups & Sonstiges", "Power-ups & misc", PG_ITEM_MISC },
     [M_ITEMAGAIN]  = { PG_SPAWN,   T_ACTION, 0x17A /*Shift+F11*/, "", "Nochmal spawnen", "Spawn again", 0 },
+    [M_H_WAVE]     = { PG_SPAWN,   T_HEADER, 0,       "", "Arena-Wellen", "Arena waves", 0 },
+    [M_WAVES]      = { PG_SPAWN,   T_TOGGLE, 0,       "", "Wellen", "Waves", 0 },
+    [M_WAVEN]      = { PG_SPAWN,   T_SLIDER, 0,       "", "Gegner in Welle 1", "Enemies in wave 1", 0 },
+    [M_WAVEADD]    = { PG_SPAWN,   T_SLIDER, 0,       "", "Mehr je Welle", "More per wave", 0 },
+    [M_WAVEGAP]    = { PG_SPAWN,   T_SLIDER, 0,       "", "Pause zwischen Wellen", "Pause between waves", 0 },
+    [M_WAVEBIG]    = { PG_SPAWN,   T_TOGGLE, 0,       "", "Grosse Gegner ab Welle 5", "Large enemies from wave 5", 0 },
+    [M_WAVESUP]    = { PG_SPAWN,   T_TOGGLE, 0,       "", "Nachschub nach jeder Welle", "Supplies after each wave", 0 },
     [M_SPAWNCNT]   = { PG_NONE,    T_SLIDER, 0,       "", "Anzahl pro Klick", "Count per click", 0 },     /* on the enemy lists */
     [M_ITEMCNT]    = { PG_NONE,    T_SLIDER, 0,       "", "Anzahl pro Klick", "Count per click", 0 },     /* on the item lists */
 
@@ -1152,6 +1320,20 @@ static int menuPx(void) {
 }
 
 
+/* ---- switches and sliders kept in wrt_settings.cfg (name = fixed name in the file, up to 15 characters) ---- */
+static const struct { int id; int* v; const char* name; } g_setSw[] = {
+    { M_RADAR, &g_radar, "radar" }, { M_RADARITEMS, &g_radarItems, "radaritems" }, { M_ARROW, &g_arrow, "enemyarrow" },
+    { M_ENEMYCNT, &g_enemyCnt, "enemycount" }, { M_WAVEBIG, &g_waveBig, "wavebig" }, { M_WAVESUP, &g_waveSup, "wavesupply" },
+    { M_STATS, &g_hudStats, "hudstats" }, { M_SECFOUND, &g_secFound, "secretsfound" }
+};
+static const struct { int id; const char* name; } g_setSl[] = {
+    { M_RADARRANGE, "radarrange" }, { M_RADARSIZE, "radarsize" },
+    { M_WAVEN, "wavestart" }, { M_WAVEADD, "wavemore" }, { M_WAVEGAP, "wavepause" }
+};
+#define NSETSW ((int)(sizeof(g_setSw) / sizeof(g_setSw[0])))
+#define NSETSL ((int)(sizeof(g_setSl) / sizeof(g_setSl[0])))
+static int* switchVar(int id) { int i; for (i = 0; i < NSETSW; i++) if (g_setSw[i].id == id) return g_setSw[i].v; return NULL; }
+
 /* ---- sliders ---- */
 typedef struct { float* v; float mn, mx, st, def; } SliderDef;
 static float g_boxDummy;
@@ -1159,6 +1341,9 @@ static float* boxField(int which);      /* box editor (defined with the ESP code
 static void   boxChanged(void);
 
 static void teleportCrosshair(void);     /* defined with the ray test */
+static void waveStart(void);
+static void waveStop(void);
+static void waveTick(void);
 
 static int sliderDef(int id, SliderDef* d) {
     d->v = NULL; d->def = 0;
@@ -1174,6 +1359,11 @@ static int sliderDef(int id, SliderDef* d) {
     case M_RANGEITEM:d->v = &g_rangeItem; d->mn = 5;    d->mx = 500;  d->st = 5;     d->def = 60;  break;
     case M_ITEMCNT:  d->v = &g_itemN;     d->mn = 1;    d->mx = 10;   d->st = 1;     d->def = 1;   break;
     case M_SPAWNCNT: d->v = &g_spawnN;    d->mn = 1;    d->mx = 10;   d->st = 1;     d->def = 1;   break;
+    case M_RADARRANGE:d->v = &g_radarRange;d->mn = 10;  d->mx = 150;  d->st = 5;     d->def = 50;  break;
+    case M_RADARSIZE:d->v = &g_radarSize; d->mn = 12;   d->mx = 40;   d->st = 1;     d->def = 22;  break;
+    case M_WAVEN:    d->v = &g_waveN;     d->mn = 1;    d->mx = 20;   d->st = 1;     d->def = 4;   break;
+    case M_WAVEADD:  d->v = &g_waveAdd;   d->mn = 0;    d->mx = 10;   d->st = 1;     d->def = 2;   break;
+    case M_WAVEGAP:  d->v = &g_waveGap;   d->mn = 3;    d->mx = 30;   d->st = 1;     d->def = 8;   break;
     case M_BOX_H:    d->v = boxField(0);  d->mn = 0.2f; d->mx = 30;   d->st = 0.1f;  break;
     case M_BOX_W:    d->v = boxField(1);  d->mn = 0.2f; d->mx = 15;   d->st = 0.1f;  break;
     case M_BOX_Y:    d->v = boxField(2);  d->mn = -5;   d->mx = 5;    d->st = 0.1f;  break;
@@ -1191,6 +1381,7 @@ static void sliderChanged(int id) {
     }
     if (id == M_RANGEITEM) g_cacheFrame = 0;
     if (id == M_BOX_H || id == M_BOX_W || id == M_BOX_Y) boxChanged();
+    { int i; for (i = 0; i < NSETSL; i++) if (g_setSl[i].id == id) g_setDirty = GetTickCount() | 1; }        /* written by settingsTick */
 }
 
 static void sliderSet(int id, float v) {
@@ -1240,7 +1431,7 @@ static void s_flt2(char* d, float f) {     /* two decimals */
 
 /* ---- profiles (wrt_profiles.cfg) ---- */
 #define NPROF 5
-typedef struct { int used, god, ammo, pu, esp, items, dead, aim, aimrange; float speed, jump, aimr, aims, bird, rnpc, ritem, dmg; } Prof;
+typedef struct { int used, god, ammo, pu, esp, items, secrets, dead, aim, aimrange; float speed, jump, aimr, aims, bird, rnpc, ritem, dmg; } Prof;
 static Prof g_prof[NPROF + 1];
 static int  g_profSel = 1, g_profStart, g_profStartDone, g_cfgLoaded;
 #define MAXLP 96
@@ -1321,7 +1512,7 @@ static void profFromCurrent(Prof* q) {
     u8* p = player();
     q->used = 1;
     q->god = p && (*(u32*)(p + PLR_FLAGS_OFS) & PLR_FLAG_GOD) ? 1 : 0;
-    q->ammo = g_infAmmo; q->pu = g_infPowerups; q->esp = g_esp; q->items = g_espItems; q->dead = g_espDead; q->aim = g_aimMode; q->aimrange = g_aimInRange;
+    q->ammo = g_infAmmo; q->pu = g_infPowerups; q->esp = g_esp; q->items = g_espItems; q->secrets = g_secrets; q->dead = g_espDead; q->aim = g_aimMode; q->aimrange = g_aimInRange;
     q->speed = g_speed; q->dmg = g_dmgMul; q->jump = g_jumpH; q->aimr = g_aimRadius; q->aims = g_aimSpeed; q->rnpc = g_rangeNpc; q->ritem = g_rangeItem;
 }
 static void profApply(int n) {
@@ -1329,7 +1520,7 @@ static void profApply(int n) {
     u8* p = player();
     if (n < 1 || n > NPROF || !q->used) return;
     if (p) { if (q->god) *(u32*)(p + PLR_FLAGS_OFS) |= PLR_FLAG_GOD; else *(u32*)(p + PLR_FLAGS_OFS) &= ~PLR_FLAG_GOD; }
-    g_infAmmo = q->ammo; g_infPowerups = q->pu; g_esp = q->esp; g_espItems = q->items; g_espDead = q->dead;
+    g_infAmmo = q->ammo; g_infPowerups = q->pu; g_esp = q->esp; g_espItems = q->items; g_secrets = q->secrets ? 1 : 0; g_espDead = q->dead;
     g_aimMode = q->aim >= 0 && q->aim <= 2 ? q->aim : 0;
     g_aimInRange = q->aimrange ? 1 : 0;
     g_speed = q->speed; g_jumpH = q->jump; g_aimRadius = q->aimr; g_aimSpeed = q->aims;
@@ -1341,7 +1532,7 @@ static void profApply(int n) {
     g_cacheFrame = 0;
 }
 
-static char g_fileBuf[16384];
+static char g_fileBuf[65536];           /* largest file: wrt_positions.cfg, 256 lines of up to 240 characters */
 
 /* ---- key bindings (menu pages "Keys", saved in wrt_keys.cfg) ----
    code = virtual key | KM_*, 0 = no key; the defaults are the vk column of g_items */
@@ -1355,16 +1546,19 @@ static const Bind g_bind[] = {
     { M_WEAPONS, PG_KEYS_A, "weapons" },   { M_ARMOR, PG_KEYS_A, "armor" },       { M_PU_GIVE, PG_KEYS_A, "powerups" },
     { M_GOLD, PG_KEYS_A, "gold" },         { M_SKIN, PG_KEYS_A, "skin" },         { M_SUICIDE, PG_KEYS_A, "suicide" },
     { M_SPEED, PG_KEYS_A, "speed" },       { M_JUMP, PG_KEYS_A, "jump" },         { M_TIME, PG_KEYS_A, "gamespeed" },
-    { M_FLY, PG_KEYS_A, "fly" },           { M_TELE, PG_KEYS_A, "teleport" },     { M_SAVEPOS, PG_KEYS_A, "savepos" },
-    { M_LOADPOS, PG_KEYS_A, "loadpos" },
+    { M_FLY, PG_KEYS_A, "fly" },           { M_TELE, PG_KEYS_A, "teleport" },     { M_POSSLOT, PG_KEYS_A, "posslot_next" },
+    { M_SAVEPOS, PG_KEYS_A, "savepos" },   { M_LOADPOS, PG_KEYS_A, "loadpos" },
     { M_DAMAGE, PG_KEYS_B, "damage" },     { M_FREEZE, PG_KEYS_B, "freeze" },     { M_KILLALL, PG_KEYS_B, "killall" },
+    { M_DIFF, PG_KEYS_B, "difficulty" },
     { M_AIM, PG_KEYS_B, "aimbot" },        { M_AIMRANGE, PG_KEYS_B, "aim_esprange" },
     { M_ESP, PG_KEYS_B, "esp" },           { M_ESPDEAD, PG_KEYS_B, "esp_dead" },  { M_ESPITEMS, PG_KEYS_B, "esp_items" },
-    { M_SPAWNAGAIN, PG_KEYS_B, "spawn_enemy" }, { M_ITEMAGAIN, PG_KEYS_B, "spawn_item" },
+    { M_SECRETS, PG_KEYS_B, "esp_secrets" },
+    { M_RADAR, PG_KEYS_B, "radar" },       { M_ARROW, PG_KEYS_B, "enemy_arrow" }, { M_ENEMYCNT, PG_KEYS_B, "enemy_count" },
+    { M_SPAWNAGAIN, PG_KEYS_B, "spawn_enemy" }, { M_ITEMAGAIN, PG_KEYS_B, "spawn_item" }, { M_WAVES, PG_KEYS_B, "waves" },
     { M_PROF_SLOT, PG_KEYS_B, "profile_next" }, { M_PROF_LOAD, PG_KEYS_B, "profile_load" },
     { KB_MENU, PG_KEYS, "menu" },          { KB_CATPREV, PG_KEYS, "menu_prev" },  { KB_CATNEXT, PG_KEYS, "menu_next" },
     { KB_BACK, PG_KEYS, "menu_back" },     { M_HUD, PG_KEYS, "hud" },             { M_HUDPOS, PG_KEYS, "hudpos" },
-    { KB_DUMP, PG_KEYS, "dump" }
+    { M_STATS, PG_KEYS, "hud_stats" },     { KB_DUMP, PG_KEYS, "dump" }
 };
 #define NBIND ((int)(sizeof(g_bind) / sizeof(g_bind[0])))
 static int  g_bkey[KB_COUNT];
@@ -1386,6 +1580,8 @@ static const char* bindLabel(int id) {
     case M_SPAWNAGAIN: return TR("Gegner nochmal spawnen", "Spawn enemy again");
     case M_ITEMAGAIN:  return TR("Item nochmal spawnen", "Spawn item again");
     case M_PROF_SLOT:  return TR("Naechstes Profil waehlen", "Select next profile");
+    case M_POSSLOT:    return TR("Naechster Positions-Platz", "Next position slot");
+    case M_WAVES:      return TR("Arena-Wellen an/aus", "Arena waves on/off");
     }
     return itemLabel(id);
 }
@@ -1493,7 +1689,7 @@ static const char* keyClash(int id, int code) {
     if (!code || (id >= KB_CATPREV && id <= KB_BACK)) return NULL;
     sc = keyScan(vk);
     if (sc && g_gameKey[sc][0]) return g_gameKey[sc];
-    if (vk == 0x75 || vk == 0x7B || vk == 0x6F || vk == 0x2D || vk == 0x24 || vk == 0x2E) return TR("Grafikmod", "graphics mod");
+    if (vk == 0x75 || vk == 0x78 || vk == 0x7B || vk == 0x6F || vk == 0x2D || vk == 0x24 || vk == 0x2E) return TR("Grafikmod", "graphics mod");
     if (vk == 'C') return TR("Fly runter", "fly down");
     return NULL;
 }
@@ -1583,6 +1779,123 @@ static void itemKeyText(int id, char* out) {
     out[0] = 0;
     if (g_bkey[id]) keyName(g_bkey[id], out); else s_cpy(out, g_items[id].key);
 }
+
+/* ---- saved positions: 9 slots per level, kept in wrt_positions.cfg ---- */
+#define NPOSSLOT 9
+#define MAXPOS 256
+typedef struct { char lv[40]; int slot; float pos[3], rot[9]; } PosSlot;       /* rot = rows right / up / forward of the player's node */
+static PosSlot g_pos[MAXPOS];
+static int     g_nPos, g_posSlot = 1;
+
+/* coordinates are written and read in double, so nothing gets lost: dec decimals (up to 7); strict reading, 0 = not a number */
+static void s_fltN(char* d, float f, int dec) {
+    double v = f;
+    u32 m = 1, i, r; int k;
+    if (v < 0) { v = -v; *d++ = '-'; }
+    if (!(v < 4000000.0)) v = 4000000.0;
+    for (k = 0; k < dec; k++) m *= 10;
+    i = (u32)v; r = (u32)((v - (double)i) * (double)m + 0.5);
+    if (r >= m) { i++; r = 0; }
+    s_dec(d, i); while (*d) d++;
+    *d++ = '.'; d[dec] = 0;
+    for (k = dec - 1; k >= 0; k--) { d[k] = (char)('0' + r % 10); r /= 10; }
+}
+static int parseNum(const char* s, float* out) {
+    double v = 0, sc = 1; int neg = *s == '-', n = 0;
+    if (neg) s++;
+    for (; *s >= '0' && *s <= '9'; s++, n++) v = v * 10 + (double)(*s - '0');
+    if (*s == '.') for (s++; *s >= '0' && *s <= '9'; s++, n++) { v = v * 10 + (double)(*s - '0'); sc *= 10; }
+    if (*s || !n || n > 15) return 0;
+    *out = (float)(neg ? -v / sc : v / sc);
+    return 1;
+}
+
+static void posKey(char* k) { levelKey(k); for (; *k; k++) if (*k <= ' ' || *k == '=') *k = '_'; }        /* one word in the file */
+static PosSlot* posFind(const char* lv, int slot) {
+    int i;
+    for (i = 0; i < g_nPos; i++) if (g_pos[i].slot == slot && s_eq(g_pos[i].lv, lv)) return &g_pos[i];
+    return NULL;
+}
+static PosSlot* posCur(void) { char k[40]; posKey(k); return posFind(k, g_posSlot); }                      /* selected slot in this level, NULL = empty */
+
+static int posSaveFile(void) {
+    char* o = g_fileBuf; char t[24]; int i, j;
+    o[0] = 0;
+    o = s_cat(o, "# Will Rock Trainer - saved positions: level, slot 1-9, x y z, view (right, up, forward). Damaged lines are skipped.\r\n");
+    for (i = 0; i < g_nPos; i++) {
+        PosSlot* s = &g_pos[i];
+        o = s_cat(o, s->lv); o = s_cat(o, " "); s_dec(t, (u32)s->slot); o = s_cat(o, t);
+        for (j = 0; j < 12; j++) {
+            if (j < 3) s_fltN(t, s->pos[j], 4); else s_fltN(t, s->rot[j - 3], 7);
+            o = s_cat(o, " "); o = s_cat(o, t);
+        }
+        o = s_cat(o, "\r\n");
+    }
+    return fileWrite("wrt_positions.cfg", g_fileBuf);
+}
+static void posLoadFile(void) {
+    const char* p;
+    g_nPos = 0;
+    if (fileRead("wrt_positions.cfg", g_fileBuf, sizeof(g_fileBuf)) <= 0) return;
+    for (p = g_fileBuf; *p; p = nextLine(p)) {
+        PosSlot s; PosSlot* d;
+        char t[24]; float n;
+        int j, ok = 1;
+        const char* q = readTok(p, s.lv, sizeof(s.lv));
+        if (!s.lv[0] || s.lv[0] == '#') continue;
+        q = readTok(q, t, sizeof(t));
+        if (!parseNum(t, &n) || n < 1 || n > NPOSSLOT || n != (float)(int)n) continue;
+        s.slot = (int)n;
+        for (j = 0; j < 12 && ok; j++) {
+            q = readTok(q, t, sizeof(t));
+            ok = parseNum(t, &n) && n > -1000000.0f && n < 1000000.0f;
+            if (j < 3) s.pos[j] = n; else s.rot[j - 3] = n;
+        }
+        for (j = 0; j < 9 && ok; j += 3) {                       /* a row of zeros would squash the player's node */
+            float l = s.rot[j] * s.rot[j] + s.rot[j + 1] * s.rot[j + 1] + s.rot[j + 2] * s.rot[j + 2];
+            ok = l > 0.01f && l < 100.0f;
+        }
+        if (!ok) continue;
+        d = posFind(s.lv, s.slot);
+        if (!d) { if (g_nPos >= MAXPOS) continue; d = &g_pos[g_nPos++]; }
+        *d = s;
+    }
+}
+
+static void posMsg(const char* s) { char t[8]; s_cpy(g_msg, TR("Platz ", "Slot ")); s_dec(t, (u32)g_posSlot); s_cat(g_msg, t); s_cat(g_msg, s); }
+static void posStore(u8* p) {
+    float* m = nodeMatrix(p);
+    PosSlot* s;
+    char k[40];
+    int i;
+    if (!m) { s_cpy(g_msg, TR("Szenenknoten nicht gefunden", "Scene node not found")); return; }
+    posKey(k);
+    if (!k[0]) { s_cpy(g_msg, TR("Kein Level aktiv", "No level active")); return; }
+    s = posFind(k, g_posSlot);
+    if (!s) {
+        if (g_nPos >= MAXPOS) { s_cpy(g_msg, TR("Positionsliste voll - einen belegten Platz ueberschreiben", "Position list full - overwrite a used slot")); return; }
+        s = &g_pos[g_nPos++];
+        s_cpy(s->lv, k); s->slot = g_posSlot;
+    }
+    for (i = 0; i < 3; i++) { s->pos[i] = m[12 + i]; s->rot[i] = m[i]; s->rot[3 + i] = m[4 + i]; s->rot[6 + i] = m[8 + i]; }
+    posMsg(posSaveFile() ? TR(": Position + Blickrichtung gespeichert", ": position + view saved") : TR(": nur bis zum Beenden (wrt_positions.cfg nicht schreibbar)", ": only until you quit (cannot write wrt_positions.cfg)"));
+}
+static void posGoto(u8* p) {
+    PosSlot* s = posCur();
+    float* m;
+    int i;
+    if (!s) {
+        posMsg(TR(" ist leer", " is empty"));
+        if (g_bkey[M_SAVEPOS]) { char k[32]; keyName(g_bkey[M_SAVEPOS], k); s_cat(g_msg, " ("); s_cat(g_msg, k); s_cat(g_msg, TR(" = speichern)", " = save)")); }
+        return;
+    }
+    m = nodeMatrix(p);
+    if (m) for (i = 0; i < 3; i++) { m[i] = s->rot[i]; m[4 + i] = s->rot[3 + i]; m[8 + i] = s->rot[6 + i]; }
+    setPlayerPos(p, s->pos);
+    for (i = 0; i < 3; i++) { F(p, PLR_VEL_OFS + 4 * i) = 0.0f; g_flyPos[i] = s->pos[i]; }
+    g_posJump = 1;
+    posMsg(TR(": Position geladen", ": position loaded"));
+}
 static void profSaveFile(void) {
     char* o = g_fileBuf; char t[24]; int i;
     o[0] = 0;
@@ -1596,6 +1909,7 @@ static void profSaveFile(void) {
         o = s_cat(o, " pu="); s_dec(t, (u32)q->pu); o = s_cat(o, t);
         o = s_cat(o, " esp="); s_dec(t, (u32)q->esp); o = s_cat(o, t);
         o = s_cat(o, " items="); s_dec(t, (u32)q->items); o = s_cat(o, t);
+        o = s_cat(o, " secrets="); s_dec(t, (u32)q->secrets); o = s_cat(o, t);
         o = s_cat(o, " dead="); s_dec(t, (u32)q->dead); o = s_cat(o, t);
         o = s_cat(o, " aim="); s_dec(t, (u32)q->aim); o = s_cat(o, t);
         o = s_cat(o, " aimrange="); s_dec(t, (u32)q->aimrange); o = s_cat(o, t);
@@ -1642,6 +1956,7 @@ static void profLoadFile(void) {
                     else if (s_eq(k, "pu")) r->pu = (int)parseF(v);
                     else if (s_eq(k, "esp")) r->esp = (int)parseF(v);
                     else if (s_eq(k, "items")) r->items = (int)parseF(v);
+                    else if (s_eq(k, "secrets")) r->secrets = (int)parseF(v);
                     else if (s_eq(k, "dead")) r->dead = (int)parseF(v);
                     else if (s_eq(k, "aim")) r->aim = (int)parseF(v);
                     else if (s_eq(k, "aimrange")) r->aimrange = (int)parseF(v);
@@ -1680,20 +1995,32 @@ static int itemState(int id) {
     case M_HUD:    return g_showHud;
     case M_ESPDEAD: return g_espDead;
     case M_ESPITEMS: return g_espItems;
+    case M_SECRETS: return g_secrets;
+    case M_DIFF:   return g_diffWish >= 0;
     case M_AIM:    return g_aimMode != 0;
     case M_AIMRANGE: return g_aimInRange;
     case M_SPEED: case M_JUMP: case M_DAMAGE: case M_TIME:
         return sliderDef(id, &d) && d.v && (*d.v > d.def + 0.001f || *d.v < d.def - 0.001f);
     case M_PROF_LEVEL: return levelProfile() == g_profSel;
     case M_PROF_START: return g_profStart == g_profSel;
+    case M_WAVES:  return g_waveOn;
     }
-    return 0;
+    return switchVar(id) ? *switchVar(id) : 0;
+}
+/* counts as an active function in the category list and in the line "Active" of the HUD: options only while their main switch is on */
+static int itemActive(int id) {
+    switch (id) {
+    case M_RADARITEMS: case M_RADARRANGE: case M_RADARSIZE: case M_RADARPOS: if (!g_radar) return 0; break;
+    case M_WAVEBIG: case M_WAVESUP: case M_WAVEN: case M_WAVEADD: case M_WAVEGAP: if (!g_waveOn) return 0; break;
+    case M_SECFOUND: if (!g_secrets) return 0; break;
+    }
+    return itemState(id);
 }
 
 static int pageActive(int pg) {
     int i, n = 0;
     if (pg == PG_PROFILES || pg == PG_SETUP) return 0;
-    for (i = 0; i < M_COUNT; i++) if (g_items[i].page == pg && itemState(i)) n++;
+    for (i = 0; i < M_COUNT; i++) if (g_items[i].page == pg && itemActive(i)) n++;
     return n;
 }
 
@@ -1717,7 +2044,15 @@ static void itemValue(int id, char* out) {
         if (f) { s_flt2(out, *f); s_cat(out, " m"); } else s_cpy(out, "-");
         break; }
     case M_BOX_TYPE: s_cpy(out, boxSelName()); break;
-    case M_LOADPOS: if (!g_posSaved) s_cpy(out, TR("(leer)", "(empty)")); break;
+    case M_POSSLOT: s_dec(out, (u32)g_posSlot); s_cat(out, posCur() ? TR(" (belegt)", " (used)") : TR(" (leer)", " (empty)")); break;
+    case M_LOADPOS: if (!posCur()) s_cpy(out, TR("(leer)", "(empty)")); break;
+    case M_RADARRANGE: s_dec(out, (u32)(g_radarRange + 0.5f)); s_cat(out, " m"); break;
+    case M_RADARSIZE: s_dec(out, (u32)(g_radarSize + 0.5f)); s_cat(out, " %"); break;
+    case M_RADARPOS: s_cpy(out, (g_lang ? g_radarPosEn : g_radarPosDe)[g_radarPos]); break;
+    case M_WAVEN: s_dec(out, (u32)(g_waveN + 0.5f)); break;
+    case M_WAVEADD: s_cpy(out, "+"); s_dec(out + 1, (u32)(g_waveAdd + 0.5f)); break;
+    case M_WAVEGAP: s_dec(out, (u32)(g_waveGap + 0.5f)); s_cat(out, " s"); break;
+    case M_DIFF:  s_cpy(out, g_diffWish < 0 ? TR("wie Spiel", "as the game") : diffName(g_diffWish)); break;
     case M_AIM:   s_cpy(out, (g_lang ? g_aimModeEn : g_aimModeTxt)[g_aimMode]); break;
     case M_MPSPAWN: s_dec(out, (u32)g_mpSpawn); break;
     case M_ITEMCNT: s_dec(out, (u32)g_itemN); break;
@@ -1735,14 +2070,36 @@ static void itemValue(int id, char* out) {
     }
 }
 
-/* wrt_settings.cfg: "lang de|en", "hudpos N", "menusize percent" (0 = auto) */
+/* wrt_settings.cfg, one "name value" per line: "lang de|en", "hudpos N", "menusize percent" (0 = auto), "posslot N",
+   "radarpos N", then the switches (0/1) and sliders of g_setSw / g_setSl. Missing lines = default. */
 static void saveSettings(void) {
-    char b[80], t[8];
+    char b[1024], t[24]; int i;               /* up to 40 characters per line */
     s_cpy(b, g_lang ? "lang en\r\n" : "lang de\r\n");
     s_cat(b, "hudpos "); s_dec(t, (u32)g_hudPos); s_cat(b, t); s_cat(b, "\r\n");
     s_cat(b, "menusize "); s_dec(t, (u32)g_menuSizes[g_menuSize]); s_cat(b, t); s_cat(b, "\r\n");
+    s_cat(b, "posslot "); s_dec(t, (u32)g_posSlot); s_cat(b, t); s_cat(b, "\r\n");
+    s_cat(b, "radarpos "); s_dec(t, (u32)g_radarPos); s_cat(b, t); s_cat(b, "\r\n");
+    for (i = 0; i < NSETSW; i++) { s_cat(b, g_setSw[i].name); s_cat(b, *g_setSw[i].v ? " 1\r\n" : " 0\r\n"); }
+    for (i = 0; i < NSETSL; i++) {
+        SliderDef d;
+        if (!sliderDef(g_setSl[i].id, &d) || !d.v) continue;
+        s_cat(b, g_setSl[i].name); s_cat(b, " "); s_flt2(t, *d.v); s_cat(b, t); s_cat(b, "\r\n");
+    }
+    g_setDirty = 0;
     fileWrite("wrt_settings.cfg", b);
 }
+/* one line of the file (k = name, r = rest of the line), for everything after "menusize" */
+static void readSetting(const char* k, const char* r) {
+    char v[16]; int i;
+    readTok(r, v, sizeof(v));
+    if (!v[0]) return;
+    if (s_eq(k, "posslot")) { i = (int)parseF(v); if (i >= 1 && i <= NPOSSLOT) g_posSlot = i; }
+    if (s_eq(k, "radarpos")) { i = (int)parseF(v); if (i >= 0 && i < NRADARPOS) g_radarPos = i; }
+    for (i = 0; i < NSETSW; i++) if (s_eq(k, g_setSw[i].name)) *g_setSw[i].v = parseF(v) != 0;
+    for (i = 0; i < NSETSL; i++) if (s_eq(k, g_setSl[i].name)) sliderSet(g_setSl[i].id, parseF(v));
+}
+/* sliders: not on every step of a drag, only when it is over or half a second after the last step */
+static void settingsTick(int dragging) { if (g_setDirty && !dragging && (int)(GetTickCount() - g_setDirty) > 500) saveSettings(); }
 
 static void doItem(int id, int dir) {
     u8* p = player();
@@ -1807,36 +2164,35 @@ static void doItem(int id, int dir) {
         s_cpy(g_msg, g_fly ? TR("Fly AN (WASD, Space hoch, C runter, Shift schnell)", "Fly ON (WASD, Space up, C down, Shift fast)") : TR("Fly AUS", "Fly OFF"));
         break;
     case M_TELE: teleportCrosshair(); break;
-    case M_SAVEPOS:
-        if (!p) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
-        {
-            float* m = nodeMatrix(p);
-            if (!m) { s_cpy(g_msg, TR("Szenenknoten nicht gefunden", "Scene node not found")); return; }
-            for (i = 0; i < 16; i++) g_savedMat[i] = m[i];
-            g_savedPos[0] = m[12]; g_savedPos[1] = m[13]; g_savedPos[2] = m[14];
-            s_cpy(g_savedLevel, g_curLevel);
-            g_posSaved = 1;
-            s_cpy(g_msg, TR("Position + Blickrichtung gespeichert", "Position + view saved"));
-        }
+    case M_POSSLOT: {
+        char v[24];
+        g_posSlot = (g_posSlot - 1 + dir + NPOSSLOT) % NPOSSLOT + 1;
+        saveSettings();
+        itemValue(id, v);
+        s_cpy(g_msg, TR("Positions-Platz ", "Position slot ")); s_cat(g_msg, v);
         break;
-    case M_LOADPOS:
+    }
+    case M_SAVEPOS: case M_LOADPOS:
         if (!p) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
-        if (!g_posSaved) {
-            s_cpy(g_msg, TR("Keine Position gespeichert", "No position saved"));
-            if (g_bkey[M_SAVEPOS]) { char k[32]; keyName(g_bkey[M_SAVEPOS], k); s_cat(g_msg, " ("); s_cat(g_msg, k); s_cat(g_msg, ")"); }
-            return;
-        }
-        {
-            float* m = nodeMatrix(p);
-            if (m) for (i = 0; i < 16; i++) m[i] = g_savedMat[i];
-            setPlayerPos(p, g_savedPos);
-            for (i = 0; i < 3; i++) { F(p, PLR_VEL_OFS + 4 * i) = 0.0f; g_flyPos[i] = g_savedPos[i]; }
-            s_cpy(g_msg, TR("Position geladen", "Position loaded"));
-        }
+        if (id == M_SAVEPOS) posStore(p); else posGoto(p);
         break;
     case M_ESP:      g_esp ^= 1; s_cpy(g_msg, g_esp ? TR("ESP AN", "ESP ON") : TR("ESP AUS", "ESP OFF")); break;
     case M_ESPDEAD:  g_espDead ^= 1; s_cpy(g_msg, g_espDead ? TR("ESP: tote Gegner werden gezeigt", "ESP: showing dead enemies") : TR("ESP: nur lebende Gegner", "ESP: living enemies only")); break;
     case M_ESPITEMS: g_cacheFrame = 0; g_espItems ^= 1; s_cpy(g_msg, g_espItems ? TR("ESP: Items AN", "ESP: items ON") : TR("ESP: Items AUS", "ESP: items OFF")); break;
+    case M_SECRETS:  g_secrets ^= 1; s_cpy(g_msg, g_secrets ? TR("ESP: Geheimnisse AN", "ESP: secrets ON") : TR("ESP: Geheimnisse AUS", "ESP: secrets OFF")); break;
+    case M_DIFF:     diffCycle(dir); break;
+    case M_RADAR: case M_RADARITEMS: case M_ARROW: case M_ENEMYCNT: case M_STATS: case M_SECFOUND: case M_WAVEBIG: case M_WAVESUP:
+        *switchVar(id) ^= 1;
+        g_cacheFrame = 0;                      /* items may be missing in the entity list */
+        saveSettings();
+        s_cpy(g_msg, itemLabel(id)); s_cat(g_msg, *switchVar(id) ? TR(": AN", ": ON") : TR(": AUS", ": OFF"));
+        break;
+    case M_RADARPOS:
+        g_radarPos = (g_radarPos + dir + NRADARPOS) % NRADARPOS;
+        saveSettings();
+        s_cpy(g_msg, "Radar: "); s_cat(g_msg, (g_lang ? g_radarPosEn : g_radarPosDe)[g_radarPos]);
+        break;
+    case M_WAVES: if (g_waveOn) waveStop(); else waveStart(); break;
     case M_AIM:
         g_aimMode = (g_aimMode + dir + 3) % 3;
         s_cpy(g_msg, "Aimbot: "); s_cat(g_msg, (g_lang ? g_aimModeEn : g_aimModeTxt)[g_aimMode]);
@@ -2001,7 +2357,6 @@ static void startLevel(int idx) {
         *(int*)(g_startMsg + 0x108) = mode;
     }
     ((PFN_PostMsg)FN_POST_MESSAGE)((void*)ADDR_MSGSYS, target, GM_MSG_START_GAME, g_startMsg, 0);
-    g_posSaved = 0;
     s_cpy(g_msg, TR("Starte Level ", "Starting level ")); s_cat(g_msg, g_levels[idx].name);
 }
 
@@ -2011,7 +2366,7 @@ static void applyCheats(void) {
     u8* p = player();
     int i;
 
-    /* level change -> forget saved position, re-init fly */
+    /* level change -> re-init fly */
     {
         static char last[128];
         readLevel(g_curLevel);
@@ -2019,10 +2374,6 @@ static void applyCheats(void) {
             s_cpy(last, g_curLevel); g_flyInit = 0;
             if (isMpLevel()) { g_mpAutoPending = 1; g_mpAutoFrame = g_frame; g_mpSpawn = 1; }
         }
-    }
-    if (g_posSaved && !s_eq(g_curLevel, g_savedLevel)) {
-        g_posSaved = 0;
-        s_cpy(g_msg, TR("Levelwechsel: gespeicherte Position geloescht", "Level changed: saved position cleared"));
     }
     if (!p) { g_flyInit = 0; if (g_restorePending) g_restoreSawGap = 1; return; }
     {   /* profiles: level profile on every (re)load of a level, start profile once */
@@ -2084,11 +2435,11 @@ static void applyCheats(void) {
         g_lastVy = vy;
     }
 
-    /* fly / noclip: we own the position; game movement is scaled to ~0 */
+    /* fly / noclip: we own the position; game movement is scaled to ~0. Nothing moves in the pause and in the photo mode (WASD) */
     if (g_fly) {
         float* m = nodeMatrix(p);
         float dt = *(float*)ADDR_FRAME_DT, spd, mv[3] = { 0, 0, 0 };
-        if (m) {
+        if (m && !g_photo && !gamePaused()) {
             if (!g_flyInit) { g_flyPos[0] = m[12]; g_flyPos[1] = m[13]; g_flyPos[2] = m[14]; g_flyInit = 1; }
             if (!(dt > 0.0f && dt < 0.5f)) dt = 1.0f / 60.0f;
             spd = 12.0f * g_speed * (keyDown(0x10) ? 3.0f : 1.0f) * dt;
@@ -2172,6 +2523,7 @@ static void menuOpen(int on) {
     int i;
     g_mouseMenu = on;
     g_dragAct = -1;
+    if (!on && g_setDirty) saveSettings();
     if (on) {
         g_curX = g_selX = g_surfW / 2; g_curY = g_selY = g_surfH / 2;
         for (i = 0; i < NNAV; i++) keyPressed(g_navVk[i]);           /* keys already held do not count */
@@ -2265,12 +2617,44 @@ static void hotkeyTick(void) {
     }
 }
 
+/* ---- photo mode of the graphics mod ----
+   dsound.dll next to WillRock.exe exports wrgfx_photo (graphics mod v0.34 and newer): 1 = the photo mode runs. It pauses the game, moves
+   a free camera with the keys and takes pictures, so the trainer closes its menu, draws nothing and leaves the keys alone meanwhile.
+   Looked up once at the first frame; without that function nothing changes. */
+typedef int (__cdecl *PFN_Photo)(void);
+static PFN_Photo g_photoFn;
+static int       g_photoAsked;
+static void photoFind(void) {
+    char path[300], *q, *name = NULL;
+    void* h;
+    u32 n = GetModuleFileNameA(NULL, path, 280);                 /* full path: the dsound.dll of Windows is loaded as well */
+    g_photoAsked = 1;
+    if (!n || n >= 280) return;
+    for (q = path; *q; q++) if (*q == '\\') name = q + 1;
+    if (!name) return;
+    s_cpy(name, "dsound.dll");
+    h = GetModuleHandleA(path);
+    if (h) g_photoFn = (PFN_Photo)GetProcAddress(h, "wrgfx_photo");
+    if (g_photoFn) logEv("Fotomodus des Grafikmods gefunden", NOVAL);
+}
+static void photoTick(void) {                                    /* every frame */
+    static u32 end;
+    int on, vk;
+    if (!g_photoAsked) photoFind();
+    on = g_photoFn && g_photoFn();
+    if (on && !g_photo) { if (g_mouseMenu) menuOpen(0); g_capId = -1; }
+    if (!on && g_photo) end = g_frame + 3;
+    g_photo = on;
+    if (g_frame < end) for (vk = 4; vk <= 0xE2; vk++) keyPressed(vk);        /* keys still held do not count; the mouse buttons come back a frame later */
+}
+
 static void frameTick(void) {
     static double lastT;
     double now;
     g_frame++;
     mouseKeysTick();
     timeTick();
+    photoTick();
     if (g_qpcFreq == 0) {
         u32 li[2];
         QueryPerformanceFrequency(li);
@@ -2295,12 +2679,16 @@ static void frameTick(void) {
                 const char* r = readTok(q, k, 16);
                 if (s_eq(k, "hudpos")) { readTok(r, v, 16); g_hudPos = (int)parseF(v); if (g_hudPos < 0 || g_hudPos >= NHUDPOS) g_hudPos = 0; }
                 if (s_eq(k, "menusize")) { int n, z; readTok(r, v, 16); z = (int)parseF(v); for (n = 0; n < NMENUSIZE; n++) if (g_menuSizes[n] == z) g_menuSize = n; }
+                readSetting(k, r);
                 q = nextLine(q);
             }
+            g_setDirty = 0;
         }
-        profLoadFile(); boxLoadFile(); keysLoad();
+        profLoadFile(); boxLoadFile(); keysLoad(); posLoadFile();
     }
     applyCheats();
+    if (g_diffWish >= 0) diffTick();
+    if (g_hudStats && g_showHud) speedTick();
 
     if (g_kbHold) { if (keyDown(g_kbHold)) g_kbHoldEnd = g_frame + 3; else if (g_frame > g_kbHoldEnd) g_kbHold = 0; }
 
@@ -2322,6 +2710,7 @@ static void frameTick(void) {
     }
     g_clickL = g_clickR = 0;
     if (g_dragAct >= 0) { if (g_mouseMenu && g_lmbDown) sliderFromCursor(g_dragAct); else g_dragAct = -1; }
+    settingsTick(g_dragAct >= 0);
     if (g_pendingLevel >= 0) { startLevel(g_pendingLevel); g_pendingLevel = -1; }
     if (g_pendingSpawn) {
         int idx = g_pendingSpawn - 1, n = (int)(g_spawnN + 0.5f), k;
@@ -2336,8 +2725,9 @@ static void frameTick(void) {
         for (k = 0; k < n; k++) spawnItem(idx, ((float)k - (float)(n - 1) * 0.5f) * 1.0f);
         if (n > 1) { char t[8]; s_cat(g_msg, " x"); s_dec(t, (u32)n); s_cat(g_msg, t); }
     }
+    waveTick();
 
-    if (!gameHasFocus()) return;
+    if (g_photo || !gameHasFocus()) return;
     if (!captureTick()) { navTick(); hotkeyTick(); }
     if (g_mouseMenu) navHideUpdate();
 }
@@ -2809,16 +3199,21 @@ static float rayDist(u8* p, const float* from, const float* dir, float max) {
     }
     return lo;
 }
+/* can the two functions above be used? (ray test found, level collision loaded) */
+static int rayReady(void) {
+    u8* world;
+    if (!losReady() || IsBadReadPtr((void*)ADDR_WORLD_P, 4) || !(world = *(u8**)ADDR_WORLD_P)) return 0;
+    return !IsBadReadPtr(world + 0x50, 4) && *(void**)(world + 0x50);
+}
 static void teleportCrosshair(void) {
     static const float up[3] = { 0, 1, 0 }, dn[3] = { 0, -1, 0 };
     static const float side[8][2] = { {1,0}, {-1,0}, {0,1}, {0,-1}, {0.7071f,0.7071f}, {-0.7071f,0.7071f}, {0.7071f,-0.7071f}, {-0.7071f,-0.7071f} };
-    u8* p = player(); u8* world;
+    u8* p = player();
     float eye[3], dir[3], q[3], b[3], len, d;
     char t[16];
     int i, k, pass;
     if (!p || !nodeMatrix(p)) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
-    if (!g_haveCam || !losReady() || IsBadReadPtr((void*)ADDR_WORLD_P, 4) || !(world = *(u8**)ADDR_WORLD_P) ||
-        IsBadReadPtr(world + 0x50, 4) || !*(void**)(world + 0x50)) { s_cpy(g_msg, TR("Teleport hier nicht moeglich", "Teleport not possible here")); return; }
+    if (!g_haveCam || !rayReady()) { s_cpy(g_msg, TR("Teleport hier nicht moeglich", "Teleport not possible here")); return; }
     dir[0] = g_view[2]; dir[1] = g_view[6]; dir[2] = g_view[10];            /* view direction */
     len = f_sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
     if (len < 0.5f) { s_cpy(g_msg, TR("Teleport hier nicht moeglich", "Teleport not possible here")); return; }
@@ -2848,8 +3243,232 @@ static void teleportCrosshair(void) {
     q[1] -= 1.6f;                                                           /* eye -> node (see playerEye) */
     setPlayerPos(p, q);
     for (i = 0; i < 3; i++) { F(p, PLR_VEL_OFS + 4 * i) = 0.0f; g_flyPos[i] = q[i]; }
+    g_posJump = 1;
     F(p, PLR_FALL_OFS) = 0.0f;
     s_cpy(g_msg, TR("Teleportiert: ", "Teleported: ")); s_dec(t, (u32)(d + 0.5f)); s_cat(g_msg, t); s_cat(g_msg, " m");
+}
+
+/* ---- arena waves (single player only) ----
+   countdown -> enemies appear one by one around the player -> wait until all are dead -> supplies -> next countdown.
+   Real time; it stands still while a game menu is open, the game is paused or in the background, the photo mode runs or a cut scene
+   shows something else (waveRests). */
+#define MAXWAVE 24                       /* wave enemies alive at the same time */
+typedef struct { u8* e; char name[24]; u32 born; int seen, here; } WaveNpc;       /* name = name of its instance, every name is used only once */
+static WaveNpc g_wv[MAXWAVE];
+static int     g_nWv;                    /* wave enemies alive at the last look at the entity list */
+static int     g_waveNo, g_waveDone;     /* running or next wave; finished waves */
+static int     g_waveLeft, g_waveLeftBig;      /* normal / large enemies of this wave that are not there yet */
+static float   g_waveRest, g_waveEndT;   /* seconds until the wave starts (0 = it runs); seconds the end message stays */
+static u32     g_waveClk;                /* frames in which the waves did not stand still; g_waveNext and "born" count in it */
+static u32     g_waveNext;               /* time of the next spawn */
+static int     g_waveFails;              /* failed spawns in a row */
+static int     g_waveTight;              /* tries in a row that found no free place */
+#define WAVE_TIGHT 9                     /* from so many on the display says so */
+static u8*     g_wavePl;                 /* player and level the waves belong to */
+static char    g_waveLv[128];
+static u8*     g_waveSt;                 /* level statistics and level time at the last look (waveTimeBack) */
+static float   g_waveT;
+
+static u32 g_rnd;                        /* xorshift, started with the clock of qpcNow */
+static u32 rnd(u32 n) {                  /* 0..n-1 */
+    if (!g_rnd) { u32 li[2]; QueryPerformanceCounter(li); g_rnd = li[0] | 1; }
+    g_rnd ^= g_rnd << 13; g_rnd ^= g_rnd >> 17; g_rnd ^= g_rnd << 5;
+    return n ? g_rnd % n : 0;
+}
+static float rndF(float a, float b) { return a + (b - a) * (float)(int)rnd(10001) / 10000.0f; }
+
+/* free place on the ground around the player: lo..hi m away, closer with every try but never less than mn m.
+   The line from the player's eye has to be free up to "wall" m behind the place and "wall" m to both sides (last tries: 0.6 m),
+   for the first tries also "room" m upwards; the ground may be "deep" m below the eye. dir = unit vector from the player to
+   the place. */
+static int findPlace(u8* p, float lo, float hi, float mn, float wall, float room, float deep, float* pos, float* dir) {
+    static const float dn[3] = { 0, -1, 0 };
+    float eye[3], q[3], r[3], a = rndF(0, 2 * PI_F), d, w;
+    int i, k;
+    if (!rayReady() || !playerEye(p, eye)) return 0;
+    for (k = 0; k < 12; k++, a += 2.4f) {                        /* golden angle: the tries spread over the whole circle */
+        float f = (float)k / 11.0f, l = lo + (mn - lo) * f;
+        dir[0] = f_sin(a); dir[1] = 0; dir[2] = f_cos(a);
+        d = rndF(l, hi + (lo - hi) * f);
+        w = rayDist(p, eye, dir, d + wall);
+        if (w >= 0) d = w - wall;
+        if (d < l) continue;
+        for (i = 0; i < 3; i++) q[i] = eye[i] + dir[i] * d;
+        w = k < 8 || wall < 0.6f ? wall : 0.6f;
+        r[0] = q[0] + dir[2] * w; r[1] = q[1]; r[2] = q[2] - dir[0] * w;
+        if (!rayFree(p, q, r)) continue;
+        r[0] = q[0] - dir[2] * w; r[2] = q[2] + dir[0] * w;
+        if (!rayFree(p, q, r)) continue;
+        if (k < 8) {
+            r[0] = q[0]; r[1] = q[1] + room; r[2] = q[2];
+            if (!rayFree(p, q, r)) continue;
+        }
+        w = rayDist(p, q, dn, deep);
+        if (w < 0) continue;
+        pos[0] = q[0]; pos[1] = q[1] - w; pos[2] = q[2];
+        return 1;
+    }
+    return 0;
+}
+
+/* called for every '$NPC' while the entity list is walked, so e is valid. A wave enemy is known by its address and by the
+   name of its instance: another object that got the same memory does not count. */
+static void waveLook(u8* e) {
+    u8* node; const char* n = NULL;
+    int i;
+    for (i = 0; i < g_nWv; i++) {
+        if (g_wv[i].e != e) continue;
+        if (!n && (!(node = *(u8**)(e + PLR_NODE_OFS)) || IsBadReadPtr(node + 0x18, 4) || !(n = *(const char**)(node + 0x18)) || IsBadReadPtr(n, 1))) return;
+        if (s_eq(n, g_wv[i].name) && F(e, NPC_HEALTH_OFS) > 0.0f) g_wv[i].here = g_wv[i].seen = 1;
+    }
+}
+/* after the walk: forget the dead ones (new ones get two seconds to show up alive) */
+static void waveLookEnd(void) {
+    int i = 0;
+    while (i < g_nWv) {
+        if (g_wv[i].here || (!g_wv[i].seen && g_waveClk - g_wv[i].born < 120)) { g_wv[i++].here = 0; continue; }
+        if (!g_wv[i].seen) logEv("Wellen: Gegner nie lebend gesehen", (u32)g_wv[i].e);
+        g_wv[i] = g_wv[--g_nWv];
+    }
+}
+
+static int waveType(int big) {                                   /* index into g_spawnTypes */
+    static const u8 ty[] = { 0, 1, 3, 4, 15,  2, 5, 6, 7, 11, 12,  8, 9, 10, 13, 16,  17, 18, 19 }, bt[] = { 20, 21, 23 };
+    return big ? bt[rnd(3)] : ty[rnd(g_waveNo >= 7 ? 19 : g_waveNo >= 5 ? 16 : g_waveNo >= 3 ? 11 : 5)];
+}
+/* 1 = there is one more enemy, 0 = the game did not create it, -1 = no free place now. Never in front of the player instead: behind a
+   wall nobody could kill the enemy and the wave would not end. */
+static int waveSpawn(u8* p) {
+    static const float mn[2][3] = { { 6, 5, 4 }, { 10, 7, 4 } };         /* least distance (normal, large), smaller after 3 and 6 tries */
+    int big = g_waveLeftBig > 0 && (int)rnd((u32)(g_waveLeft + g_waveLeftBig)) < g_waveLeftBig;
+    const SpawnType* st = &g_spawnTypes[waveType(big)];
+    float pos[3], dir[3];
+    WaveNpc* w = &g_wv[g_nWv];
+    if (rayReady()) {
+        if (!findPlace(p, big ? 14.0f : 8.0f, big ? 22.0f : 16.0f, mn[big][g_waveTight < 6 ? g_waveTight / 3 : 2], 1.5f, big ? 5.0f : 1.0f, 15.0f, pos, dir)) return -1;
+        pos[1] += 0.2f + st->yoff; dir[0] = -dir[0]; dir[2] = -dir[2];                  /* looks at the player */
+    } else if (!spawnFront(st, rndF(-2, 2), pos, &dir[0], &dir[2])) return -1;          /* walls cannot be checked at all */
+    w->e = spawnAt(st->tpl, st->cls, pos, dir[0], dir[2], NULL);
+    if (!w->e) return 0;
+    s_cpy(w->name, "wrt_spawn_"); s_dec(w->name + 10, (u32)g_spawnCount);
+    w->born = g_waveClk; w->seen = w->here = 0;
+    g_nWv++;
+    if (big) g_waveLeftBig--; else g_waveLeft--;
+    return 1;
+}
+
+static int waveItem(u8* p, const char* tpl) {                    /* next to the player; no room there = at his feet */
+    float pos[3], dir[3];
+    float* m = nodeMatrix(p);
+    if (!m) return 0;
+    if (!findPlace(p, 1.6f, 2.4f, 1.0f, 0.5f, 0.2f, 3.5f, pos, dir)) { pos[0] = m[12]; pos[1] = m[13]; pos[2] = m[14]; dir[0] = 0; dir[2] = 1; }
+    pos[1] += 0.5f;
+    return spawnAt(tpl, itemClass(tpl), pos, -dir[0], -dir[2], NULL) != NULL;
+}
+static int waveSupply(u8* p) {
+    const char* am[NITEMT];
+    int i, n = 0, ok;
+    for (i = 0; i < NITEMT; i++) if (g_itemTypes[i].cat == IC_AMMO && !s_has(g_itemTypes[i].tpl, "nuke")) am[n++] = g_itemTypes[i].tpl;
+    ok = waveItem(p, "item_medkit2");
+    i = (int)rnd((u32)n);
+    ok += waveItem(p, am[i]); ok += waveItem(p, am[(i + 1 + (int)rnd((u32)n - 1)) % n]);      /* two different ones */
+    if (g_waveDone % 5 == 0) { ok += waveItem(p, "item_armor3"); ok += waveItem(p, rnd(2) ? "item_quad_damage" : "item_unholy_armor"); }
+    return ok;
+}
+
+static void waveMsg(char* d, const char* de, const char* en, int n) { char t[12]; s_cat(d, g_lang ? en : de); s_dec(t, (u32)n); s_cat(d, t); }
+/* savegame of the same level loaded (the player may keep his address): other statistics or the level time went back */
+static int waveTimeBack(void) {
+    u8* st = statsObj();
+    float t;
+    if (!st) return 0;
+    if (g_waveSt && st != g_waveSt) return 1;
+    g_waveSt = st;
+    if (!levelTime(st, &t)) return 0;
+    if (t < g_waveT - 0.05f) return 1;
+    g_waveT = t;
+    return 0;
+}
+/* the waves stand still: game menu, pause, photo mode, background, or the camera is more than 5 m away from the player (cut scene).
+   Never longer than 60 s for the camera alone: a level whose camera space is shifted must not stop the waves for good */
+static int waveRests(u8* p) {
+    static double since;
+    u8* cam;
+    float eye[3], d = 0;
+    int i;
+    if (inGameMenu() || gamePaused() || g_photo || !gameHasFocus()) return 1;
+    if (IsBadReadPtr((void*)ADDR_CAMERA_P, 4) || !(cam = *(u8**)ADDR_CAMERA_P) || IsBadReadPtr(cam + 0x30, 12) || !playerEye(p, eye)) return 0;
+    for (i = 0; i < 3; i++) { eye[i] -= F(cam, 0x30 + 4 * i); d += eye[i] * eye[i]; }
+    if (!(d > 5.0f * 5.0f)) { since = 0; return 0; }
+    if (since == 0) since = qpcNow();
+    return (qpcNow() - since) / g_qpcFreq < 60.0;
+}
+static void waveStart(void) {
+    u8* p = player();
+    if (!p || F(p, PLR_HEALTH_OFS) <= 0.0f || !g_curLevel[0]) { s_cpy(g_msg, TR("Kein Spieler aktiv", "No active player")); return; }
+    if (!singlePlayer()) { s_cpy(g_msg, TR("Arena-Wellen gibt es nur im Einzelspieler", "Arena waves work only in single player")); return; }
+    g_waveOn = 1; g_waveNo = 1; g_waveDone = 0; g_nWv = 0; g_waveLeft = g_waveLeftBig = g_waveFails = g_waveTight = 0;
+    g_waveRest = g_waveGap; g_waveEndT = 0;
+    g_wavePl = p; s_cpy(g_waveLv, g_curLevel);
+    g_waveSt = NULL; g_waveT = 0; waveTimeBack();
+    s_cpy(g_msg, TR("Arena-Wellen AN", "Arena waves ON"));
+}
+static void waveStop(void) {
+    if (!g_waveOn) return;
+    g_waveOn = 0; g_nWv = 0; g_waveEndT = 5.0f;
+    g_msg[0] = 0; waveMsg(g_msg, "Wellen beendet: ", "Waves ended: ", g_waveDone); s_cat(g_msg, TR(" geschafft", " completed"));
+}
+static void waveTick(void) {                                     /* every frame */
+    static double last;
+    double now = qpcNow();
+    float dt = last > 0 ? (float)((now - last) / g_qpcFreq) : 0;
+    u8* p = player();
+    int ok;
+    last = now;
+    if (dt > 0.25f) dt = 0.25f;                                  /* hitch, loading pause */
+    if (g_waveEndT > 0 && !gamePaused() && !g_photo) g_waveEndT -= dt;
+    if (!g_waveOn) return;
+    if (!p || p != g_wavePl || !s_eq(g_waveLv, g_curLevel) || F(p, PLR_HEALTH_OFS) <= 0.0f || !singlePlayer() || waveTimeBack()) { waveStop(); return; }      /* other level, savegame loaded, dead, multiplayer */
+    if (waveRests(p)) return;
+    g_waveClk++;
+    if (g_waveRest > 0) {
+        g_waveRest -= dt;
+        if (g_waveRest > 0) return;
+        g_waveLeft = (int)(g_waveN + 0.5f) + (g_waveNo - 1) * (int)(g_waveAdd + 0.5f);
+        g_waveLeftBig = g_waveBig && g_waveNo % 5 == 0 ? g_waveNo / 5 : 0;
+        g_waveNext = g_waveClk;
+        return;
+    }
+    if (g_waveLeft + g_waveLeftBig > 0) {
+        if (g_nWv >= MAXWAVE || (int)(g_waveClk - g_waveNext) < 0) return;
+        ok = waveSpawn(p);
+        g_waveNext = g_waveClk + (ok < 0 ? 15 : 10);
+        if (ok > 0) g_waveFails = g_waveTight = 0;
+        else if (ok < 0) { if (++g_waveTight == WAVE_TIGHT) logEv("Wellen: kein freier Platz fuer Gegner", NOVAL); }       /* goes on trying */
+        else if (++g_waveFails >= 30) { logEv(g_msg, NOVAL); waveStop(); s_cat(g_msg, TR(" (Spawnen fehlgeschlagen)", " (spawning failed)")); }
+        return;
+    }
+    if (g_nWv) return;
+    g_waveDone = g_waveNo++;
+    g_waveRest = g_waveGap;
+    ok = g_waveSup ? waveSupply(p) : 0;
+    g_msg[0] = 0; waveMsg(g_msg, "Welle ", "Wave ", g_waveDone); s_cat(g_msg, TR(" geschafft", " completed"));
+    if (ok) s_cat(g_msg, TR(" - Nachschub liegt neben dir", " - supplies are next to you"));
+}
+/* text of the display at the top of the screen, 0 = nothing to show */
+static int waveText(char* d) {
+    d[0] = 0;
+    if (g_waveOn && g_waveRest > 0) {
+        int s = (int)g_waveRest;
+        if ((float)s < g_waveRest) s++;
+        waveMsg(d, "Welle ", "Wave ", g_waveNo); waveMsg(d, " in ", " in ", s); s_cat(d, " s");
+    } else if (g_waveOn) {
+        int n = g_nWv + g_waveLeft + g_waveLeftBig;
+        waveMsg(d, "Welle ", "Wave ", g_waveNo); waveMsg(d, " - noch ", " - ", n);
+        s_cat(d, g_lang ? n == 1 ? " enemy left" : " enemies left" : " Gegner");
+        if (g_waveTight >= WAVE_TIGHT) s_cat(d, TR(" - zu eng hier", " - not enough room"));
+    } else if (g_waveEndT > 0) { waveMsg(d, "Wellen beendet: ", "Waves ended: ", g_waveDone); s_cat(d, TR(" geschafft", " completed")); }
+    return d[0] != 0;
 }
 
 /* result per object, renewed every few frames (enemies 3, items 12) */
@@ -3034,17 +3653,19 @@ static char g_cacheLevel[128];
 
 static void rebuildCache(void) {
     u8* e = NULL;
-    int guard = 0;
+    int guard = 0, items = g_espItems || (g_radar && g_radarItems);
     g_nCache = 0;
     {
     int nNpc = 0, nItm = 0;
-    while (guard++ < 50000 && g_nCache < MAXCACHE) {
+    while (guard++ < 50000) {
         u32 tag;
         e = ((PFN_NextEnt)FN_NEXT_ENTITY)(e);
         if (!e) break;
         tag = *(u32*)(e + 0x14);
+        if (g_nWv && tag == ENT_TAG_NPC) waveLook(e);
+        if (g_nCache >= MAXCACHE) continue;
         if (tag == ENT_TAG_NPC) { if (nNpc >= 512) continue; nNpc++; }
-        else if (g_espItems && tag == ENT_TAG_ITEM) { if (nItm >= 512) continue; nItm++; }
+        else if (items && tag == ENT_TAG_ITEM) { if (nItm >= 512) continue; nItm++; }
         else continue;
         {
             g_cacheName[g_nCache][0] = 0; g_cacheH[g_nCache] = 0.6f; g_cacheW[g_nCache] = 0.6f; g_cacheBird[g_nCache] = 0; g_cacheY[g_nCache] = 0.0f; g_cacheSz[g_nCache] = -1;
@@ -3061,19 +3682,127 @@ static void rebuildCache(void) {
         }
     }
     }
+    if (g_nWv) waveLookEnd();
     g_cacheFrame = g_frame;
     s_cpy(g_cacheLevel, g_curLevel);
+}
+/* foot of the box of cache entry ci, m = matrix of its node */
+static void cacheBase(int ci, const float* m, float* base) {
+    int k;
+    base[0] = m[12]; base[1] = m[13] + g_cacheY[ci]; base[2] = m[14];
+    if (g_cacheBird[ci] && g_birdFwd > 0.001f) {                 /* harpy: model sits ahead of its node */
+        float fl = f_sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+        if (fl > 0.0001f) for (k = 0; k < 3; k++) base[k] += m[8 + k] / fl * g_birdFwd;
+    }
+}
+
+/* ---- overview: radar, arrow to the nearest enemy, enemy counter ----
+   Fed every frame from the entity list above; the switches and ranges of the ESP do not matter here. Something new on
+   the radar needs only an addMark() (world position, kind, colour) in overviewCollect. */
+enum { MK_NPC, MK_SECRET, MK_ITEM, MK_KINDS };      /* drawn from the last kind to the first, so enemies are on top */
+typedef struct { float pos[3]; u32 c; int kind; } Mark;
+#define MAXMARK (MAXCACHE + 128)
+static Mark  g_mk[MAXMARK];
+static int   g_nMk;
+static int   g_npcAlive = -1;            /* living enemies in the level, -1 = not known in this frame */
+static float g_nearPos[3], g_nearDist;   /* the nearest one: position, distance in m */
+static int   g_nearSeen;                 /* ... is somewhere in the picture */
+
+static void addMark(const float* pos, int kind, u32 c) {
+    Mark* k = &g_mk[g_nMk];
+    if (g_nMk >= MAXMARK) return;
+    k->pos[0] = pos[0]; k->pos[1] = pos[1]; k->pos[2] = pos[2]; k->kind = kind; k->c = c;
+    g_nMk++;
+}
+/* is any part of a box (foot point, height, width) inside the picture? Looks at 9 heights */
+static int inPicture(const float* base, float h, float w) {
+    int i, x, y;
+    for (i = 0; i <= 8; i++) {
+        float q[3], z, hw;
+        q[0] = base[0]; q[1] = base[1] + h * (float)i / 8.0f; q[2] = base[2];
+        if (!project(q, &x, &y, NULL)) continue;
+        z = ((q[0] + g_corr[0]) * g_view[2] + (q[1] + g_corr[1]) * g_view[6] + (q[2] + g_corr[2]) * g_view[10] + g_view[14]) * g_proj[11];
+        hw = w * 0.25f * g_proj[0] * (float)g_surfW / z;         /* half the width in px */
+        if (hw < 0) hw = -hw;
+        if ((float)x + hw >= 0 && (float)x - hw < (float)g_surfW && y >= 0 && y < g_surfH) return 1;
+    }
+    return 0;
+}
+static void overviewCollect(const float* pm) {
+    int ci, k, near = -1;
+    float best = 1e30f, base[3];
+    g_npcAlive = 0;
+    for (ci = 0; ci < g_nCache; ci++) {
+        u8* e = g_cache[ci];
+        float* m; float d = 0;
+        u32 tag;
+        if (IsBadReadPtr(e, 0x100)) continue;
+        tag = *(u32*)(e + 0x14);
+        if (tag == ENT_TAG_ITEM ? !g_radar || !g_radarItems : tag != ENT_TAG_NPC || F(e, NPC_HEALTH_OFS) <= 0.0f) continue;
+        if (!(m = nodeMatrix(e))) continue;
+        cacheBase(ci, m, base);
+        if (tag == ENT_TAG_ITEM) { addMark(base, MK_ITEM, 0xFFFFE020); continue; }
+        addMark(base, MK_NPC, 0xFFFF3030);
+        g_npcAlive++;
+        for (k = 0; k < 3; k++) d += (base[k] - pm[12 + k]) * (base[k] - pm[12 + k]);
+        if (d < best) { best = d; near = ci; for (k = 0; k < 3; k++) g_nearPos[k] = base[k]; }
+    }
+    g_nearDist = near < 0 ? 0 : f_sqrt(best);
+    g_nearSeen = near < 0 || inPicture(g_nearPos, g_cacheH[near], g_cacheW[near]);
+}
+
+/* ---- secrets ----
+   [0x64FFBC] -> list, +0xA0 = number of zones, +0xA4 = pointers to them. A zone has an upright box (volume at +0x98, set up when +0x9C
+   is not 0): x +0xB0 / +0xBC, y +0xA0 / +0xA4 (both equal = open to the top), z +0xB8 / +0xC4. Found = flag 0x20 at +0x80, or +0x130
+   above 0. Read again every frame, the zones belong to the level. */
+#define MAXSECRET  100
+#define SECRET_COL 0xFF70D0FF
+typedef struct { float b[2][3], mid[3], dist; int found, on, x, y; } Secret;      /* b = lowest / highest corner; on, x, y = centre in the picture */
+static Secret g_sec[MAXSECRET];
+static int    g_nSec;
+static void secretsCollect(const float* pm) {
+    static const u8 ofs[2][3] = { { 0xB0, 0xA0, 0xB8 }, { 0xBC, 0xA4, 0xC4 } };
+    u8 *list, *z;
+    int i, k, n;
+    if (IsBadReadPtr((void*)ADDR_SECRETS_P, 4) || !(list = *(u8**)ADDR_SECRETS_P) || IsBadReadPtr(list + 0xA0, 4 + 4 * MAXSECRET)) return;
+    n = *(int*)(list + 0xA0);
+    if (n > MAXSECRET) return;
+    for (i = 0; i < n; i++) {
+        Secret* s = &g_sec[g_nSec];
+        float d = 0;
+        z = *(u8**)(list + 0xA4 + 4 * i);
+        if (!z || IsBadReadPtr(z, 0x174) || *(u32*)(z + 0x98) != SECRET_VT || !*(u32*)(z + 0x9C)) continue;
+        s->found = (*(u32*)(z + 0x80) & 0x20) || *(int*)(z + 0x130) > 0;
+        if (s->found && !g_secFound) continue;
+        for (k = 0; k < 3; k++) {
+            float lo = F(z, ofs[0][k]), hi = F(z, ofs[1][k]);
+            if (!(lo > -100000.0f && lo < 100000.0f && hi > -100000.0f && hi < 100000.0f)) break;
+            if (hi < lo) { float t = lo; lo = hi; hi = t; }
+            if (k == 1 && hi - lo < 0.0001f) hi = lo + 3.2f;
+            s->b[0][k] = lo; s->b[1][k] = hi; s->mid[k] = (lo + hi) * 0.5f;
+            d += (s->mid[k] - pm[12 + k]) * (s->mid[k] - pm[12 + k]);
+        }
+        if (k < 3) continue;
+        s->dist = f_sqrt(d);
+        if (g_radar) addMark(s->mid, MK_SECRET, s->found ? 0xFF909090 : SECRET_COL);
+        g_nSec++;
+    }
 }
 
 static void collectTargets(void* surf) {
     u8* e;
     u8* p = player();
     float* pm = p ? nodeMatrix(p) : NULL;
-    int ci, n = 0;
-    g_nt = 0;
+    int ci, n = 0, esp = g_esp || g_espItems || g_aimMode, menu = inGameMenu();
+    int over = pm && (((g_radar || g_arrow) && !menu) || (g_enemyCnt && g_showHud && !g_mouseMenu));       /* only what is drawn */
+    g_nt = 0; g_nMk = 0; g_nSec = 0; g_npcAlive = -1;
     pickCamera();
-    if (!g_haveCam || !(g_esp || g_espItems || g_aimMode) || !p) return;
+    if (!g_haveCam || !p) return;
+    if (g_secrets && pm && !menu) secretsCollect(pm);
+    if (!(esp || over || g_nWv)) return;
     if (g_frame - g_cacheFrame >= 10 || !s_eq(g_cacheLevel, g_curLevel)) rebuildCache();
+    if (over) overviewCollect(pm);
+    if (!esp) return;
     (void)surf;
     for (ci = 0; ci < g_nCache && g_nt < MAXT; ci++) {
         float* m;
@@ -3096,11 +3825,7 @@ static void collectTargets(void* surf) {
             hp = F(e, NPC_HEALTH_OFS);
             if (hp <= 0.0f && !g_espDead) continue;
         }
-        base[0] = m[12]; base[1] = m[13] + g_cacheY[ci]; base[2] = m[14];
-        if (!isItem && g_cacheBird[ci] && g_birdFwd > 0.001f) {      /* harpy: model sits ahead of its node */
-            float fl = f_sqrt(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
-            if (fl > 0.0001f) for (k = 0; k < 3; k++) base[k] += m[8 + k] / fl * g_birdFwd;
-        }
+        cacheBase(ci, m, base);
         for (k = 0; k < 3; k++) { head[k] = base[k]; mid[k] = base[k]; }
         head[1] += g_cacheH[ci];
         mid[1]  += isItem ? g_cacheH[ci] * 0.5f : g_cacheH[ci] * 0.65f;
@@ -3141,8 +3866,9 @@ typedef HRESULT (WINAPI *PFN_SetTex)(void*, u32, void*);
 typedef HRESULT (WINAPI *PFN_GetTSS)(void*, u32, u32, u32*);
 typedef HRESULT (WINAPI *PFN_SetTSS)(void*, u32, u32, u32);
 #define MAXV 4096
+#define MAXTV 24576                           /* room for MAXMARK radar marks of 18 corners each + disc, arrow, wave display */
 static Vtx g_lv[MAXV]; static int g_nlv;      /* line list */
-static Vtx g_tv[MAXV]; static int g_ntv;      /* triangle list */
+static Vtx g_tv[MAXTV]; static int g_ntv;     /* triangle list (overview: radar, arrow, wave display) */
 
 static void addLineV(float x0, float y0, float x1, float y1, u32 c) {
     if (g_nlv + 2 > MAXV) return;
@@ -3209,6 +3935,50 @@ static void espGeometry(void) {
         if (g_mouseMenu && g_menuPage == PG_BOXES && g_boxSel >= 0 && t->sz == g_boxSel) { c = 0xFF00FFFF; thick = 3; }
         if (i == g_aimTarget) { c = 0xFFFFFF00; thick = 3; }
         addRectV((float)(t->x - t->w / 2), (float)(t->y - t->h), (float)(t->x + t->w / 2), (float)t->y, c, thick);
+    }
+}
+
+/* line cut off at the borders of the picture, its ends may be far outside; thick = 1 or 2 px */
+static void addLineClip(float x0, float y0, float x1, float y1, u32 c, int thick) {
+    float dx = x1 - x0, dy = y1 - y0, t0 = 0, t1 = 1, p, q;
+    int k;
+    for (k = 0; k < 4; k++) {                                    /* left, right, top, bottom */
+        p = k == 0 ? -dx : k == 1 ? dx : k == 2 ? -dy : dy;
+        q = k == 0 ? x0 : k == 1 ? (float)g_surfW - x0 : k == 2 ? y0 : (float)g_surfH - y0;
+        if (p == 0) { if (q < 0) return; continue; }
+        q /= p;
+        if (p < 0) { if (q > t0) t0 = q; } else if (q < t1) t1 = q;
+    }
+    if (!(t0 < t1)) return;
+    x1 = x0 + dx * t1; y1 = y0 + dy * t1; x0 += dx * t0; y0 += dy * t0;
+    addLineV(x0, y0, x1, y1, c);
+    if (thick < 2) return;
+    if ((dx < 0 ? -dx : dx) > (dy < 0 ? -dy : dy)) addLineV(x0, y0 + 1, x1, y1 + 1, c); else addLineV(x0 + 1, y0, x1 + 1, y1, c);
+}
+/* secrets: the edges of the box, or a small diamond at its centre when a part of the box is behind the camera */
+static void secretGeometry(void) {
+    int i, j, k;
+    for (i = 0; i < g_nSec; i++) {
+        Secret* s = &g_sec[i];
+        u32 c = s->found ? 0xFF909090 : SECRET_COL;
+        int x[8], y[8], front = 0, th = s->found ? 1 : 2;
+        s->on = project(s->mid, &s->x, &s->y, NULL);
+        if (g_nlv >= MAXV / 2) continue;                         /* the other half is for the ESP boxes */
+        for (k = 0; k < 8; k++) {
+            float q[3];
+            for (j = 0; j < 3; j++) q[j] = s->b[k >> j & 1][j];
+            x[k] = 0x7FFFFFFF;                                   /* stays like this only when the point is behind the camera */
+            project(q, &x[k], &y[k], NULL);
+            if (x[k] != 0x7FFFFFFF) front++;
+        }
+        if (front == 8) {
+            for (k = 0; k < 8; k++) for (j = 1; j < 8; j <<= 1)
+                if (!(k & j)) addLineClip((float)x[k], (float)y[k], (float)x[k | j], (float)y[k | j], c, th);
+        } else if (s->on) {
+            float cx = (float)s->x, cy = (float)s->y, d = (float)(g_surfH / 90 + 1);
+            addLineClip(cx, cy - d, cx + d, cy, c, th); addLineClip(cx + d, cy, cx, cy + d, c, th);
+            addLineClip(cx, cy + d, cx - d, cy, c, th); addLineClip(cx - d, cy, cx, cy - d, c, th);
+        }
     }
 }
 
@@ -3324,6 +4094,7 @@ static TVtx  g_qv[MAXQ]; static int g_nqv, g_qMax = MAXQ;     /* text quads (tri
 static Vtx   g_bv[1536]; static int g_nbv;     /* background triangles of the panel */
 static Vtx   g_cv[64];   static int g_ncv;     /* cursor triangles (drawn last) */
 static int g_nlvEsp, g_nqvEsp;                 /* lines / text up to here belong to the ESP (below the panel) */
+static int g_nqvOver;                          /* text from g_nqvEsp up to here belongs to the overview (between ESP and panel) */
 static int g_cw = 8, g_cwBig = 9, g_bigText;   /* g_bigText: qText uses the menu font */
 static int g_bigPx, g_bigWant = 17, g_bigCell = 21;
 static void* g_fontBig;
@@ -3490,12 +4261,13 @@ static void d3dFlushAll(void) {
     ((PFN_SetTSS)vt[37])(dev, 1, 1, 1 /*DISABLE*/);
     passPlain(dev, vt);
     if (o_SetRenderState) o_SetRenderState(dev, 27, 1);
-    /* ESP first, the panel above it, the cursor last */
-    if (g_ntv) ((PFN_DrawPrim)vt[25])(dev, 4, 0x44, g_tv, (u32)g_ntv, 0);
+    /* ESP first, then the overview, the panel above them, the cursor last */
     if (g_nlvEsp) ((PFN_DrawPrim)vt[25])(dev, 2, 0x44, g_lv, (u32)g_nlvEsp, 0);
     passText(dev, vt, 0, g_nqvEsp);
+    if (g_ntv) ((PFN_DrawPrim)vt[25])(dev, 4, 0x44, g_tv, (u32)g_ntv, 0);
+    passText(dev, vt, g_nqvEsp, g_nqvOver);
     if (g_nbv) ((PFN_DrawPrim)vt[25])(dev, 4, 0x44, g_bv, (u32)g_nbv, 0);
-    passText(dev, vt, g_nqvEsp, g_nqv);
+    passText(dev, vt, g_nqvOver, g_nqv);
     if (g_ncv) ((PFN_DrawPrim)vt[25])(dev, 4, 0x44, g_cv, (u32)g_ncv, 0);
     if (g_nlv > g_nlvEsp) ((PFN_DrawPrim)vt[25])(dev, 2, 0x44, g_lv + g_nlvEsp, (u32)(g_nlv - g_nlvEsp), 0);
     /* restore */
@@ -3693,6 +4465,8 @@ static void buildMenu(void) {
     } else if (pg >= PG_ITEM_HP && pg <= PG_ITEM_MISC) {
         for (i = 0; i < NITEMT; i++) if (g_itemTypes[i].cat == pg - PG_ITEM_HP) s_cpy(pageLine(C_WHITE, ACT_ITEM + i)->txt, itemTypeLabel(i));
         pageHint(TR("Klick / Enter = vor dir spawnen (experimentell)", "Click / Enter = spawn in front of you (experimental)"), C_GREY);
+    } else if (pg == PG_FIGHT) {
+        g_rowC++; pageHint(TR("Schwierigkeit: Gegnermengen aendern sich erst im naechsten Level", "Difficulty: the numbers of enemies change with the next level"), C_GREY);
     } else if (pg == PG_BOXES) {
         g_rowC++;
         pageHint(TR("Gewaehlter Gegner = tuerkise Boxen (ESP muss an sein)", "Selected type = cyan boxes (ESP must be on)"), C_GREY);
@@ -3745,6 +4519,28 @@ static void buildMenu(void) {
     if (sel >= 0) { if (g_ln[sel].act != g_sel) setSel(g_ln[sel].act); g_ln[sel].col = C_YELLOW; }
 }
 
+/* level statistics, two lines; a line without sensible values is left out */
+static void cat2(char* d, u32 v) { if (v < 10) s_cat(d, "0"); catDec(d, v); }
+static void catOf(char* d, const char* name, u32 a, u32 b) { s_cat(d, name); catDec(d, a); s_cat(d, "/"); catDec(d, b); }
+static void hudStats(const u8* p) {
+    const u8* st = statsObj();
+    LevelStat q;
+    float t;
+    char* l;
+    if (!st) return;
+    if (levelTime(st, &t)) {
+        u32 s = (u32)t;
+        l = addLine(0x00C0C0C0);
+        s_cpy(l, TR("Zeit ", "Time ")); catDec(l, s / 3600); s_cat(l, ":"); cat2(l, s / 60 % 60); s_cat(l, ":"); cat2(l, s % 60);
+        catFlt(l, TR("  Tempo ", "  Speed "), g_runSpeed); s_cat(l, " m/s");
+    }
+    if (levelStat(st, p, &q)) {
+        l = addLine(0x00C0C0C0);
+        catOf(l, "Kills ", (u32)q.kill[0], (u32)q.kill[1]);
+        catOf(l, TR("  Geheimnisse ", "  Secrets "), (u32)q.secret[0], (u32)q.secret[1]);
+        catOf(l, "  Gold ", (u32)q.gold[0], (u32)q.gold[1]);
+    }
+}
 /* compact HUD: only what is switched on */
 static void buildHud(void) {
     char hx[64];
@@ -3757,7 +4553,8 @@ static void buildHud(void) {
     s_cpy(addLine(C_GREY), TR("Aktiv:", "Active:"));
     for (i = 0; i < M_COUNT; i++) {
         const Item* it = &g_items[i];
-        if ((it->type != T_TOGGLE && it->type != T_CYCLE && it->type != T_SLIDER) || it->page == PG_PROFILES || it->page == PG_SETUP || !itemState(i)) continue;
+        if ((it->type != T_TOGGLE && it->type != T_CYCLE && it->type != T_SLIDER) || it->page == PG_PROFILES || it->page == PG_SETUP || !itemActive(i)) continue;
+        if (i == M_ENEMYCNT || i == M_STATS || i == M_DIFF || i == M_RADARITEMS || i == M_SECFOUND || i == M_WAVEBIG || i == M_WAVESUP) continue;      /* own line below; mere options */
         l = addLine(0x0000FF00);
         s_cpy(l, itemLabel(i));
         itemValue(i, hx);
@@ -3769,14 +4566,22 @@ static void buildHud(void) {
         l = addLine(0x00C0C0C0);
         catFlt(l, "HP ", F(p, PLR_HEALTH_OFS)); catFlt(l, TR("  Ruest. ", "  Armor "), F(p, PLR_ARMOR_OFS)); catFlt(l, "  Gold ", F(p, PLR_GOLD_OFS));
         l = addLine(0x00C0C0C0); s_cpy(l, TR("Schwierigkeit: ", "Difficulty: ")); s_cat(l, difficultyName());
+        if (g_enemyCnt) {
+            l = addLine(0x00C0C0C0); s_cpy(l, TR("Gegner: ", "Enemies: "));
+            if (g_npcAlive < 0) s_cat(l, "-"); else catDec(l, (u32)g_npcAlive);
+            if (g_npcAlive > 0) { s_cat(l, " ("); catDec(l, (u32)g_nearDist); s_cat(l, " m)"); }
+        }
+        if (g_hudStats) hudStats(p);
     }
     if (g_esp || g_aimMode) {
         l = addLine(0x004040FF); s_cpy(l, "ESP: "); catDec(l, (u32)g_espCount);
         s_cat(l, g_haveCam ? TR(" Gegner", " enemies") : TR(" (keine Kamera)", " (no camera)"));
     }
-    if (g_posSaved) {
+    if (posCur()) {
+        const float* v = posCur()->pos;
         l = addLine(0x00C0C0C0);
-        catFlt(l, TR("Gesp. Pos: ", "Saved pos: "), g_savedPos[0]); catFlt(l, " / ", g_savedPos[1]); catFlt(l, " / ", g_savedPos[2]);
+        s_cpy(l, TR("Gesp. Pos ", "Saved pos ")); catDec(l, (u32)g_posSlot);
+        catFlt(l, ": ", v[0]); catFlt(l, " / ", v[1]); catFlt(l, " / ", v[2]);
     }
     l = addLine(C_GREY); keyName(g_bkey[KB_MENU], l); s_cat(l, TR(" Menue", " menu"));
     s_cpy(addLine(0x0080FFFF), g_msg);
@@ -3867,6 +4672,122 @@ static void panelGeometry(void) {
     g_bigText = 0;
 }
 
+/* ---- overview geometry (GPU path only): everything goes into g_tv, one draw call; text in the menu font ---- */
+static void addTriV(float x0, float y0, float x1, float y1, float x2, float y2, u32 c) {
+    Vtx* v = &g_tv[g_ntv];
+    int k;
+    if (g_ntv + 3 > MAXTV) return;
+    v[0].x = x0; v[0].y = y0; v[1].x = x1; v[1].y = y1; v[2].x = x2; v[2].y = y2;
+    for (k = 0; k < 3; k++) { v[k].z = 0; v[k].rhw = 1; v[k].c = c; }
+    g_ntv += 3;
+}
+static void addQuadT(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, u32 c) {      /* corners in order around it */
+    addTriV(x0, y0, x1, y1, x2, y2, c); addTriV(x0, y0, x2, y2, x3, y3, c);
+}
+/* triangle with its tip in direction (dx, dy): tip t px in front of (x, y), base b px behind it, half width w */
+static void addTipV(float x, float y, float dx, float dy, float t, float b, float w, u32 c) {
+    addTriV(x + dx * t, y + dy * t, x - dx * b - dy * w, y - dy * b + dx * w, x - dx * b + dy * w, y - dy * b - dx * w, c);
+}
+
+/* view direction in the horizontal plane as unit vectors (x, z): f = ahead, r = to the right in the picture.
+   Taken from the axes "forward" and "up" of the VIEW matrix together, so it also works when looking straight up or down. */
+static int viewAxes(float* f, float* r) {
+    float s = g_proj[11] < 0 ? -1.0f : 1.0f, l;
+    f[0] = s * (g_view[5] * g_view[2] - g_view[6] * g_view[1]);
+    f[1] = s * (g_view[5] * g_view[10] - g_view[6] * g_view[9]);
+    l = f_sqrt(f[0] * f[0] + f[1] * f[1]);
+    if (l < 0.001f) return 0;
+    f[0] /= l; f[1] /= l;
+    l = (g_view[0] * f[1] - g_view[8] * f[0]) * g_proj[0];
+    if (l < 0) { r[0] = -f[1]; r[1] = f[0]; } else { r[0] = f[1]; r[1] = -f[0]; }
+    return 1;
+}
+
+static void radarGeometry(const float* pm) {
+    static const float oc[8][2] = { { 1, 0 }, { 0.7071f, 0.7071f }, { 0, 1 }, { -0.7071f, 0.7071f }, { -1, 0 }, { -0.7071f, -0.7071f }, { 0, -1 }, { 0.7071f, -0.7071f } };
+    static int hudH;                     /* height of the compact HUD (not drawn while the menu is open) */
+    float f[2], r[2], rad = (float)g_surfH * g_radarSize / 200.0f, gap = (float)g_surfH / 50.0f, rim, dot, sc, cx, cy, a;
+    int i, k, kind;
+    if (!viewAxes(f, r)) return;
+    if (!g_mouseMenu) { Panel q; layout(g_cw, 16, 10, 0, &q); hudH = q.h; }
+    cx = g_radarPos & 1 ? gap + rad : (float)g_surfW - gap - rad;
+    cy = gap + rad + (g_hudPos == (g_radarPos ^ 2) ? (float)hudH : 0);                   /* same corner: next to the HUD */
+    if (cy > (float)g_surfH - gap - rad) cy = (float)g_surfH - gap - rad;
+    if (g_radarPos >= 2) cy = (float)g_surfH - cy;
+    rim = rad * 0.02f; if (rim < 1.5f) rim = 1.5f;
+    dot = rad * 0.035f; if (dot < 2.0f) dot = 2.0f;
+    for (i = 0; i < 48; i++) {
+        float a0 = (float)i * (2 * PI_F / 48), a1 = (float)((i + 1) % 48) * (2 * PI_F / 48), c0 = f_cos(a0), s0 = f_sin(a0), c1 = f_cos(a1), s1 = f_sin(a1), n = rad - rim;
+        addTriV(cx, cy, cx + n * c0, cy + n * s0, cx + n * c1, cy + n * s1, 0x98101820);
+        addQuadT(cx + n * c0, cy + n * s0, cx + rad * c0, cy + rad * s0, cx + rad * c1, cy + rad * s1, cx + n * c1, cy + n * s1, 0xE0607890);
+    }
+    a = f_atan2(1.0f, g_proj[0] < 0 ? -g_proj[0] : g_proj[0]);                           /* half the horizontal field of view */
+    for (i = -1; i <= 1; i += 2) {
+        float x = (float)i * f_sin(a), y = -f_cos(a), n = rad - rim, w = rad * 0.005f;
+        if (w < 0.5f) w = 0.5f;
+        addQuadT(cx - y * w, cy + x * w, cx + x * n - y * w, cy + y * n + x * w, cx + x * n + y * w, cy + y * n - x * w, cx + y * w, cy - x * w, 0x90A0B8C8);
+    }
+    sc = (rad - rim - 1.6f * dot) / g_radarRange;                                       /* marks at the edge of the range stay inside the rim */
+    for (kind = MK_KINDS - 1; kind >= 0; kind--) for (i = 0; i < g_nMk; i++) {
+        const Mark* m = &g_mk[i];
+        float dx = m->pos[0] - pm[12], dy = m->pos[1] - pm[13], dz = m->pos[2] - pm[14], x, y, d = kind == MK_NPC ? dot : dot * 0.75f;
+        if (m->kind != kind) continue;
+        x = dx * dx + dz * dz;
+        if (x > g_radarRange * g_radarRange) {
+            if (kind != MK_SECRET) continue;
+            x = g_radarRange / f_sqrt(x); dx *= x; dz *= x;                              /* secrets out of range: at the rim */
+        }
+        x = cx + (dx * r[0] + dz * r[1]) * sc; y = cy - (dx * f[0] + dz * f[1]) * sc;
+        if (kind == MK_SECRET) { d = dot * 1.4f; addQuadT(x, y - d, x + d, y, x, y + d, x - d, y, m->c); }
+        else if (dy > 3.0f || dy < -3.0f) addTipV(x, y, 0, dy > 0 ? -1.0f : 1.0f, d * 1.5f, d * 0.9f, d * 1.3f, m->c);           /* higher / lower */
+        else for (k = 1; k < 7; k++) addTriV(x + d, y, x + d * oc[k][0], y + d * oc[k][1], x + d * oc[k + 1][0], y + d * oc[k + 1][1], m->c);
+    }
+    addTipV(cx, cy, 0, -1, dot * 2.3f, dot * 1.8f, dot * 1.7f, 0xFF000000);
+    addTipV(cx, cy, 0, -1, dot * 1.6f, dot * 1.2f, dot * 1.1f, 0xFFFFFFFF);
+}
+
+/* the nearest living enemy is not in the picture: arrow around the centre, up = ahead, right = right, down = behind */
+static void arrowGeometry(const float* pm) {
+    float f[2], r[2], dx = g_nearPos[0] - pm[12], dz = g_nearPos[2] - pm[14], x, y, l, s = (float)g_surfH * 0.019f, rad = (float)g_surfH * 0.12f, cx, cy;
+    char t[24];
+    int i;
+    if (g_npcAlive <= 0 || g_nearSeen || !viewAxes(f, r)) return;
+    x = dx * r[0] + dz * r[1]; y = -(dx * f[0] + dz * f[1]);
+    l = f_sqrt(x * x + y * y);
+    if (l < 0.01f) { x = 0; y = -1; } else { x /= l; y /= l; }
+    cx = (float)g_surfW * 0.5f + x * rad; cy = (float)g_surfH * 0.5f + y * rad;
+    for (i = 0; i < 2; i++) {                                                            /* black outline, then red: tip, two corners, notch */
+        float k = i ? s : s * 1.4f, w = k * 0.62f, tx = cx + x * k, ty = cy + y * k, bx = cx - x * k * 0.65f, by = cy - y * k * 0.65f, nx = cx - x * k * 0.3f, ny = cy - y * k * 0.3f;
+        addTriV(tx, ty, bx - y * w, by + x * w, nx, ny, i ? 0xFFFF3030 : 0xFF000000);
+        addTriV(tx, ty, nx, ny, bx + y * w, by - x * w, i ? 0xFFFF3030 : 0xFF000000);
+    }
+    s_dec(t, (u32)g_nearDist); s_cat(t, " m");
+    dx = (float)(s_len(t) * g_cwBig); dz = (float)g_bigPx;                               /* size of the text; it starts just outside the arrow */
+    l = s * 1.4f + (float)g_bigPx * 0.3f + (x < 0 ? -x : x) * dx * 0.5f + (y < 0 ? -y : y) * dz * 0.5f;
+    qTextS((float)(int)(cx + x * l - dx * 0.5f), (float)(int)(cy + y * l - (float)g_bigCell * 0.5f), t, 0x004040FF);
+}
+
+/* state of the arena waves at the top of the screen */
+static void waveGeometry(void) {
+    char t[64];
+    float w, h = (float)(g_bigPx + g_bigPx / 8), pad = (float)(g_bigPx / 2), x, y = (float)(g_surfH / 20);
+    if (!waveText(t)) return;
+    w = (float)(s_len(t) * g_cwBig); x = (float)(int)(((float)g_surfW - w) * 0.5f);
+    addQuadT(x - pad, y - pad * 0.5f, x + w + pad, y - pad * 0.5f, x + w + pad, y + h + pad * 0.5f, x - pad, y + h + pad * 0.5f, 0xC0101820);
+    qTextS(x, y, t, C_HEAD);
+}
+
+/* nothing of this while a menu of the game is open */
+static void overviewGeometry(void) {
+    u8* p = player();
+    float* pm;
+    if (!g_haveCam || !p || !(pm = nodeMatrix(p)) || inGameMenu()) return;
+    g_bigText = 1;
+    if (g_radar) radarGeometry(pm);
+    if (g_arrow) arrowGeometry(pm);
+    waveGeometry();
+    g_bigText = 0;
+}
 
 static void drawOverlayInner(void* surf);
 /* compact HUD position (mouse menu is always centred) */
@@ -3892,13 +4813,21 @@ static void drawOverlayInner(void* surf) {
 
     /* GPU path: everything (boxes, panel, text, labels, cursor) in one D3D pass */
     g_nlv = g_ntv = g_nqv = g_nbv = g_ncv = 0;
+    if (g_nSec) secretGeometry();
     if (g_esp || g_espItems || g_aimMode) espGeometry();
     g_nlvEsp = g_nlv;
-    if (g_mouseMenu || !g_bigPx) g_bigWant = menuPx();
+    if (g_mouseMenu || g_arrow || g_waveOn || !g_bigPx) g_bigWant = menuPx();
     if (g_devFrame) { if (g_trace) logEv("  buildFont", NOVAL); buildFont(); }
     if (g_trace) logEv(g_devFrame ? "  D3D-Pfad" : "  Ersatz-Pfad (kein Device)", NOVAL);
     if (g_devFrame && g_fontTex) {
         g_qMax = MAXQ_LBL;
+        for (i = 0; i < g_nSec; i++) {                                 /* secrets: above the centre */
+            const Secret* s = &g_sec[i];
+            char t[32];
+            if (!s->on) continue;
+            s_cpy(t, TR("Geheimnis ", "Secret ")); catDec(t, (u32)s->dist); s_cat(t, "m");
+            qTextS((float)(s->x - s_len(t) * g_cw / 2), (float)(s->y - g_surfH / 90 - 20), t, s->found ? 0x00A0A0A0 : 0x00FFD070);
+        }
         if (g_esp || g_espItems) for (i = 0; i < g_nt; i++) {          /* labels */
             Target* tg = &g_t[i];
             char t[64];
@@ -3911,6 +4840,8 @@ static void drawOverlayInner(void* surf) {
             qTextS((float)(tg->x - tg->w / 2), (float)(tg->y - tg->h - 17), t, tg->vis == 0 ? 0x00A0A0A0 : tg->item ? 0x0000FFFF : !tg->alive ? 0x00707070 : 0x004040FF);
         }
         g_nqvEsp = g_nqv; g_qMax = MAXQ;
+        overviewGeometry();
+        g_nqvOver = g_nqv;
         panelGeometry();
         if (g_mouseMenu) cursorGeometry();
         d3dFlushAll();
@@ -3981,11 +4912,13 @@ static HRESULT WINAPI h_Blt(void* This, void* dstRect, void* src, void* srcRect,
     if (This == g_primary && src && surfaceOk(This, src)) {
         if (g_trace) logEv(" frameTick", NOVAL);
         frameTick();
-        if (g_trace) logEv(" collectTargets", NOVAL);
-        collectTargets(src); aimbot();
-        if (g_trace) logEv(" drawOverlay", NOVAL);
-        drawOverlay(src);
-        if (g_trace) logEv(" Overlay fertig", NOVAL);
+        if (!g_photo) {
+            if (g_trace) logEv(" collectTargets", NOVAL);
+            collectTargets(src); aimbot();
+            if (g_trace) logEv(" drawOverlay", NOVAL);
+            drawOverlay(src);
+            if (g_trace) logEv(" Overlay fertig", NOVAL);
+        }
         g_nViews = 0; g_nProj = 0; g_devFrame = NULL;
     }
     {
@@ -3996,7 +4929,7 @@ static HRESULT WINAPI h_Blt(void* This, void* dstRect, void* src, void* srcRect,
 }
 
 static HRESULT WINAPI h_BltFast(void* This, u32 x, u32 y, void* src, void* srcRect, u32 trans) {
-    if (This == g_primary && src && surfaceOk(This, src)) { frameTick(); collectTargets(src); aimbot(); drawOverlay(src); g_nViews = 0; g_nProj = 0; g_devFrame = NULL; }
+    if (This == g_primary && src && surfaceOk(This, src)) { frameTick(); if (!g_photo) { collectTargets(src); aimbot(); drawOverlay(src); } g_nViews = 0; g_nProj = 0; g_devFrame = NULL; }
     return o_BltFast(This, x, y, src, srcRect, trans);
 }
 
@@ -4006,7 +4939,7 @@ static HRESULT WINAPI h_Flip(void* This, void* target, u32 flags) {
     void** vt = *(void***)This;
     if (surfaceOk(This, NULL)) {
         frameTick();
-        if (((PFN_GetAttached)vt[12])(This, caps, &bb) == 0 && bb) {
+        if (!g_photo && ((PFN_GetAttached)vt[12])(This, caps, &bb) == 0 && bb) {
             if (surfaceOk(This, bb)) { collectTargets(bb); aimbot(); drawOverlay(bb); }
             ((PFN_Release)(*(void***)bb)[2])(bb);
         }
@@ -4154,7 +5087,7 @@ HRESULT WINAPI DirectDrawEnumerateA(void* cb, void* ctx) {
 
 BOOL WINAPI DllMain(void* inst, u32 reason, void* res) {
     (void)res;
-    if (reason == 1) { DisableThreadLibraryCalls(inst); CreateDirectoryA(WRT_DIR, NULL); loadReal(); hookDInputIAT(); logEv("Trainer v2.24 geladen", NOVAL); patchSavePicture(); }
+    if (reason == 1) { DisableThreadLibraryCalls(inst); CreateDirectoryA(WRT_DIR, NULL); loadReal(); hookDInputIAT(); logEv("Trainer v2.25 geladen", NOVAL); patchSavePicture(); }
     return 1;
 }
 

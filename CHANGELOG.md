@@ -2,6 +2,18 @@
 
 v2.23 is the first public release. The versions before it were not published; they are listed here to show how the trainer developed. The dates are build dates.
 
+## v2.25 – 2026-12-25
+
+- Radar, arrow to the nearest enemy and enemy counter
+- ESP for secrets
+- Level statistics in the small HUD: time, run speed, kills, secrets, gold
+- Arena waves: growing waves of enemies around the player, with supplies (single player only)
+- Difficulty can be changed while playing (single player only)
+- 9 saved positions per level, kept after a restart
+- Fly/noclip no longer moves the player while the game is paused
+- The trainer hides itself while the photo mode of the graphics mod (v0.34 or newer) runs
+- The key menu also warns about F9 (screenshot key of the graphics mod)
+
 ## v2.24 – 2026-12-25
 
 - Fixed: mouse buttons can now be assigned as keys (wheel click and side buttons, Mouse3 to Mouse5). The game takes the mouse exclusively, so Windows did not report these buttons to the trainer.

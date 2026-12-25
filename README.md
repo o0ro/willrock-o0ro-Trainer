@@ -2,7 +2,7 @@
 
 # Will Rock Trainer
 
-In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, aimbot, spawning, level select and profiles, all in a menu you open with **F5**. It is a single `ddraw.dll` next to the game's EXE; no game files are changed.
+In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, radar, aimbot, spawning, arena waves, level select and profiles, all in a menu you open with **F5**. It is a single `ddraw.dll` next to the game's EXE; no game files are changed.
 
 > **Not for speedruns.** The overlay shows "NOT FOR RUNS" on purpose. The trainer is meant for practice and for fun in single player, not for runs and not for online games.
 
@@ -24,6 +24,15 @@ In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, 
 <img src="screenshots/willrock_trainer_esp_group.jpg" width="49%" alt="ESP boxes around a group of satyrs">
 </p>
 
+**Radar and arrow to the nearest enemy**
+
+<p>
+<img src="screenshots/willrock_trainer_arrow.jpg" width="49%" alt="Red arrow with the distance to the nearest enemy">
+<img src="screenshots/willrock_trainer_radar.jpg" width="49%" alt="Radar with enemies in front of the player">
+</p>
+
+<img src="screenshots/willrock_trainer_radar_hud.png" width="260" alt="Small HUD with the radar below">
+
 **Menu (F5)**
 
 <p>
@@ -36,6 +45,8 @@ In-game trainer for **Will Rock** (2003, PC): god mode, weapons, movement, ESP, 
 <img src="screenshots/willrock_trainer_menu_profiles.png" width="49%" alt="Menu: Profiles">
 <img src="screenshots/willrock_trainer_menu_settings.png" width="49%" alt="Menu: Settings">
 </p>
+
+These pictures show v2.23; the functions added in v2.25 are not in them yet.
 
 **Small HUD (F3)**
 
@@ -63,13 +74,18 @@ The trainer starts in German. To switch: F5 > **Einstellungen** > **Sprache / La
 | Category | Functions |
 | --- | --- |
 | Player | God mode, infinite ammo, infinite power-ups; give all weapons, armor, power-ups, gold; change skin, suicide |
-| Movement | Run speed, jump height, game speed 0.1x–3x, fly/noclip, teleport to the crosshair, save/load position |
-| Combat & aimbot | Damage to enemies x1–x10, freeze enemies, kill all enemies; aimbot with radius and speed, only takes visible targets |
-| ESP | Boxes around enemies and items with adjustable range, dead enemies, box editor |
-| Spawning | Normal enemies, large enemies and bosses, health, armor, gold, weapons, ammo, power-ups |
+| Movement | Run speed, jump height, game speed 0.1x–3x, fly/noclip, teleport to the crosshair, save/load position (9 per level, kept after a restart) |
+| Combat & aimbot | Damage to enemies x1–x10, freeze enemies, kill all enemies, change the difficulty while playing; aimbot with radius and speed, only takes visible targets |
+| ESP | Boxes around enemies and items with adjustable range, dead enemies, box editor; secrets, radar, arrow to the nearest enemy, enemy counter and level statistics in the small HUD |
+| Spawning | Normal enemies, large enemies and bosses, health, armor, gold, weapons, ammo, power-ups; arena waves |
 | Levels | All chapters and the multiplayer maps |
 | Profiles | Save settings, load them automatically in a level or at game start |
 | Settings | Language, menu size, small HUD (6 positions), keys |
+
+- **Radar:** enemies red, items yellow, secrets light blue; a triangle means higher or lower than you. Range, size and corner can be changed.
+- **Level statistics:** time, run speed, kills, secrets and gold.
+- **Arena waves:** growing waves of enemies appear around you, with supplies in between. Single player only. An enemy that cannot reach you keeps the wave open; Alt+6 kills it.
+- **Difficulty:** single player only and not saved. The number of enemies changes from the next level on.
 
 The trainer also fixes a crash of the game: the load menu no longer crashes on a savegame that has no preview picture.
 
@@ -95,9 +111,11 @@ All keys can be changed in the menu: **Settings** > **Change keys**. Click a fun
 | Num 8 | Run speed |
 | Num 0 | Jump height |
 | Num - | Fly/noclip (WASD, Space up, C down, Shift fast) |
-| Num 7 / Num 9 | Save / load position |
+| Num 7 / Num 9 | Save / load position (in the chosen slot) |
 | Num + | ESP: enemy boxes |
 | Num . | Aimbot |
+
+The functions added in v2.25 have no default key; you can give them one in **Change keys**: position slot, radar, arrow, enemy counter, statistics, secrets, waves, difficulty.
 
 The game's own debug keys, also listed in the menu: Alt+1 freeze enemies, Alt+5 change skin, Alt+6 kill all enemies, Alt+8 suicide.
 
@@ -107,7 +125,8 @@ The trainer creates the folder `bin\wrtrainer\`:
 
 | File | Content |
 | --- | --- |
-| `wrt_settings.cfg` | Language, menu size, HUD position |
+| `wrt_settings.cfg` | Language, menu size, HUD position, radar, waves |
+| `wrt_positions.cfg` | Saved positions |
 | `wrt_keys.cfg` | Own keys (delete the file = default keys) |
 | `wrt_profiles.cfg` | Profiles |
 | `wrt_boxes.cfg` | ESP box sizes |
@@ -119,6 +138,8 @@ The trainer uses fixed memory addresses, so it only works with the EXE it was ma
 
 - `WillRock.exe`, 2,584,576 bytes
 - SHA-256 `7ef350b294ec0ac87cbcf04b193f1a96e6c598baeff62ec572cb1b5b13cd31b7`
+
+It works together with the [Will Rock graphics mod](https://github.com/o0ro/willrock-o0ro-GFX) (`dsound.dll`). The trainer hides itself while the photo mode of the graphics mod runs.
 
 ## Build
 
