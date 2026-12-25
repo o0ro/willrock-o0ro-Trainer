@@ -75,7 +75,7 @@ The trainer also fixes a crash of the game: the load menu no longer crashes on a
 
 ## Keys
 
-All keys can be changed in the menu: **Settings** > **Change keys**. Click a function and press the new key (also with Shift or Ctrl); right click removes the key. An orange "!" means that the game or the graphics mod already uses it.
+All keys can be changed in the menu: **Settings** > **Change keys**. Click a function and press the new key (also with Shift or Ctrl); right click removes the key. The wheel click and the side buttons of the mouse work too, the left and right button and scrolling do not. An orange "!" means that the game or the graphics mod already uses it.
 
 | Default key | Function |
 | --- | --- |

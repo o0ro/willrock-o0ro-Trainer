@@ -1,5 +1,7 @@
 /*
  * Will Rock Speedrun Trainer - ddraw.dll proxy
+ * v2.24: mouse buttons 3-5 (wheel click, side buttons) really work as keys: the game takes the mouse exclusively, so Windows
+ *        reports no buttons; they are now read from the game's DirectInput mouse (asked for 8 instead of 4 buttons).
  * v2.23: menu rebuilt: fixed-size panel with a category list on the left (no main page any more), columns name / value /
  *        key, section headings, status line. Sorted anew: "Combat & aimbot" (damage, freeze, kill all, aimbot), one page
  *        for all spawning, "Settings" (language, menu size, small HUD, keys); the debug page is gone.
@@ -121,7 +123,7 @@ typedef void*          HANDLE;
 #define WINAPI __stdcall
 #define IMP __declspec(dllimport)
 #define NULL ((void*)0)
-#define TITLE "WILL ROCK TRAINER v2.23 - NOT FOR RUNS"
+#define TITLE "WILL ROCK TRAINER v2.24 - NOT FOR RUNS"
 
 /* ---- kernel32 ---- */
 IMP void*  WINAPI LoadLibraryA(const char*);
@@ -270,6 +272,7 @@ typedef HRESULT (WINAPI *PFN_DICreateDevice)(void*, const void*, void**, void*);
 typedef HRESULT (WINAPI *PFN_DIGetState)(void*, u32, void*);
 typedef HRESULT (WINAPI *PFN_DIGetData)(void*, u32, void*, u32*, u32);
 typedef HRESULT (WINAPI *PFN_DIGetCaps)(void*, void*);
+typedef HRESULT (WINAPI *PFN_DISetFormat)(void*, const u32*);
 
 static void*             g_realDD;
 static PFN_DDCreateEx    o_DDCreateEx;
@@ -874,7 +877,15 @@ static double qpcNow(void) {
 }
 
 /* ---------------- keys ---------------- */
-static int keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+/* Mouse buttons 3-5 (VK 4-6): with HideMouse=Yes the game takes the mouse exclusively, then Windows does not report any
+   button. They come from the game's own DirectInput mouse (h_GetState / h_GetData). */
+static u8  g_msBtn[3], g_msHit[3], g_msNow[3];   /* state; pressed since the last frame; value for this frame */
+static int g_msSeen;                             /* how many of them DirectInput delivers: 0 (no data yet), 2 or 3 */
+static void mouseKeysTick(void) { int i; for (i = 0; i < 3; i++) { g_msNow[i] = g_msBtn[i] | g_msHit[i]; g_msHit[i] = 0; } }
+static int keyDown(int vk) {
+    if (vk >= 4 && vk < 4 + g_msSeen) return g_msNow[vk - 4];
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 static int keyPressed(int vk) {
     int down = keyDown(vk);
@@ -1434,7 +1445,7 @@ static void keyName(int code, char* out) {
 /* virtual key -> DirectInput code */
 static int keyScan(int vk) {
     int sc;
-    if (vk >= 4 && vk <= 6) return 0x102 + vk - 4;
+    if (vk >= 4 && vk <= 6) return vk == 6 ? 0 : 0x102 + vk - 4;      /* the game knows only 4 mouse buttons */
     if (vk == 0x13) return 0xC5;
     if (vk == 0x2C) return 0xB7;
     sc = (int)(MapVirtualKeyA((u32)vk, 0) & 0x7F);
@@ -1551,7 +1562,7 @@ static void captureStart(int id) {
     int vk;
     for (vk = 4; vk <= 0xE2; vk++) keyPressed(vk);               /* keys already held do not count */
     g_capId = id;
-    s_cpy(g_msg, TR("Taste druecken (Esc = Abbruch)", "Press a key (Esc = cancel)"));
+    s_cpy(g_msg, TR("Taste, Radklick oder Maus-Seitentaste druecken (Esc = Abbruch)", "Press a key, the wheel button or a mouse side button (Esc = cancel)"));
 }
 static void captureCancel(void) { g_capId = -1; s_cpy(g_msg, TR("Abgebrochen", "Cancelled")); }
 /* 1 = a function waits for its key, no hotkeys in this frame */
@@ -2258,6 +2269,7 @@ static void frameTick(void) {
     static double lastT;
     double now;
     g_frame++;
+    mouseKeysTick();
     timeTick();
     if (g_qpcFreq == 0) {
         u32 li[2];
@@ -2293,7 +2305,10 @@ static void frameTick(void) {
     if (g_kbHold) { if (keyDown(g_kbHold)) g_kbHoldEnd = g_frame + 3; else if (g_frame > g_kbHoldEnd) g_kbHold = 0; }
 
     /* mouse clicks from the DInput hook */
-    if (g_capId >= 0 && (g_clickL || g_clickR)) { captureCancel(); g_clickR = 0; }
+    if (g_capId >= 0 && (g_clickL || g_clickR)) {
+        captureCancel(); g_clickR = 0;
+        s_cpy(g_msg, TR("Abgebrochen (linke/rechte Maustaste geht hier nicht)", "Cancelled (left/right mouse button cannot be used)"));
+    }
     if (g_mouseMenu && (g_clickL || g_clickR)) {
         int r = hitLine();
         if (r >= 0) {
@@ -2333,6 +2348,7 @@ static PFN_DICreateW     o_DICreateW;
 static PFN_DIGetState    o_GetState;
 static PFN_DIGetData     o_GetData;
 static PFN_DIGetCaps     o_GetCaps;
+static PFN_DISetFormat   o_SetFormat;
 static void*             g_devPtr[8];
 static int               g_devType[8];   /* 2 mouse, 3 keyboard, 0 other */
 static int               g_nDev;
@@ -2362,13 +2378,42 @@ static void cursorMove(int dx, int dy) {
 
 static u8 g_mbPrev[2];
 static int g_lmbDown;      /* game's left mouse button as seen through DirectInput */
+static void* g_msDev;      /* the game's mouse */
+static void* g_ms8;        /* ... if it accepted the format with 8 buttons */
+
+/* The game asks for a mouse with 4 buttons (DIMOUSESTATE, 16 bytes, 0x60AFE0); button 5 would never arrive. It gets the
+   same format with 8 buttons (20 bytes, same offsets); h_GetState still hands out the 16 bytes the game expects. */
+static HRESULT WINAPI h_SetFormat(void* This, const u32* f) {
+    static u32 fmt[6], obj[11][4];
+    if (This == g_ms8) g_ms8 = NULL;
+    if (f && f[0] == 24 && f[1] == 16 && f[3] == 16 && f[4] == 7 && f[5]) {
+        HRESULT hr;
+        int i;
+        memcpy(obj, (const void*)f[5], 7 * 16);
+        for (i = 7; i < 11; i++) { obj[i][0] = 0; obj[i][1] = (u32)i + 9; obj[i][2] = 0x80FFFF0C /*optional button*/; obj[i][3] = 0; }
+        memcpy(fmt, f, 24);
+        fmt[3] = 20; fmt[4] = 11; fmt[5] = (u32)obj;
+        hr = o_SetFormat(This, fmt);
+        if (hr == 0) { g_ms8 = This; logEv("Maus: Format mit 8 Tasten", NOVAL); return hr; }
+        logEv("Maus: 8 Tasten abgelehnt", (u32)hr);
+    }
+    return o_SetFormat(This, f);
+}
 
 static HRESULT WINAPI h_GetState(void* This, u32 cb, void* data) {
-    HRESULT hr = o_GetState(This, cb, data);
-    int t;
+    u32 raw[5];
+    int t, i, wide = This == g_ms8 && cb == 16 && data;
+    HRESULT hr = o_GetState(This, wide ? 20 : cb, wide ? raw : data);
+    if (hr != 0 && This == g_msDev) for (i = 0; i < 3; i++) g_msBtn[i] = 0;      /* mouse lost (Alt+Tab): no button stays down */
     if (hr != 0 || !data) return hr;
+    if (wide) memcpy(data, raw, 16);
     t = devType(This);
-    if (t == 2 && cb >= 16) g_lmbDown = (((u8*)data)[12] & 0x80) != 0;
+    if (t == 2 && cb >= 16) {
+        const u8* b = wide ? (const u8*)raw : (const u8*)data;
+        g_lmbDown = (b[12] & 0x80) != 0;
+        g_msDev = This; g_msSeen = wide || cb >= 20 ? 3 : 2;
+        for (i = 0; i < g_msSeen; i++) g_msBtn[i] = (b[14 + i] & 0x80) != 0;
+    }
     if (t == 3 && kbBlocked()) memset(data, 0, cb);          /* a trainer key is being chosen */
     else if (t == 3 && g_mouseMenu && cb >= 256) { int i; for (i = 0; i < 256; i++) if (g_navHide[i]) ((u8*)data)[i] = 0; }     /* menu keys */
     if (t == 2 && g_mouseMenu && cb >= 16) {
@@ -2399,6 +2444,10 @@ static HRESULT WINAPI h_GetData(void* This, u32 cbObj, void* rg, u32* inout, u32
         for (i = 0; i < n; i++) {
             u32* r = (u32*)((u8*)rg + i * cbObj);
             if (r[0] == 12) g_lmbDown = (r[1] & 0x80) != 0;
+            if (r[0] >= 14 && r[0] <= 16) {                      /* buttons 3-5, also clicks shorter than a frame */
+                g_msBtn[r[0] - 14] = (r[1] & 0x80) != 0;
+                if (r[1] & 0x80) g_msHit[r[0] - 14] = 1;
+            }
         }
     }
     if (t == 3 && (kbBlocked() || g_mouseMenu) && rg && cbObj >= 16) {        /* key being chosen: only releases pass; open menu: no menu keys */
@@ -2464,6 +2513,7 @@ static void hookDeviceVtable(void* di, const u32* guid) {
             o_GetCaps = (PFN_DIGetCaps)vt[3];
             patchSlot(vt, 9,  (void*)h_GetState, (void**)&o_GetState);
             patchSlot(vt, 10, (void*)h_GetData,  (void**)&o_GetData);
+            patchSlot(vt, 11, (void*)h_SetFormat, (void**)&o_SetFormat);
         }
     }
     ((PFN_Release)(*(void***)dev)[2])(dev);
@@ -3652,7 +3702,7 @@ static void buildMenu(void) {
         for (i = 0; i < NBIND; i++) if (g_bind[i].page == pg) addKeyLine(g_bind[i].id);
         if (pg == PG_KEYS) { g_rowC++; addItemLine(M_KEYRESET); }
         g_rowC++;
-        pageHint(TR("Klick / Enter, dann Taste druecken (auch Shift/Strg + Taste)", "Click / Enter, then press a key (Shift/Ctrl + key works too)"), C_GREY);
+        pageHint(TR("Klick / Enter, dann Taste oder Maustaste 3-5 (auch mit Shift/Strg)", "Click / Enter, then a key or mouse button 3-5 (also with Shift/Ctrl)"), C_GREY);
         pageHint(TR("Esc = Abbruch  |  Rechtsklick = Taste entfernen", "Esc = cancel  |  right click = remove key"), C_GREY);
         pageHint(TR("! = Taste hat schon eine andere Funktion", "! = key already does something else"), C_ORANGE);
     } else if (pg == PG_PROFILES) {
@@ -4104,7 +4154,7 @@ HRESULT WINAPI DirectDrawEnumerateA(void* cb, void* ctx) {
 
 BOOL WINAPI DllMain(void* inst, u32 reason, void* res) {
     (void)res;
-    if (reason == 1) { DisableThreadLibraryCalls(inst); CreateDirectoryA(WRT_DIR, NULL); loadReal(); hookDInputIAT(); logEv("Trainer v2.23 geladen", NOVAL); patchSavePicture(); }
+    if (reason == 1) { DisableThreadLibraryCalls(inst); CreateDirectoryA(WRT_DIR, NULL); loadReal(); hookDInputIAT(); logEv("Trainer v2.24 geladen", NOVAL); patchSavePicture(); }
     return 1;
 }
 

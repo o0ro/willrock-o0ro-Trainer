@@ -2,6 +2,10 @@
 
 v2.23 is the first public release. The versions before it were not published; they are listed here to show how the trainer developed. The dates are build dates.
 
+## v2.24 – 2026-12-25
+
+- Fixed: mouse buttons can now be assigned as keys (wheel click and side buttons, Mouse3 to Mouse5). The game takes the mouse exclusively, so Windows did not report these buttons to the trainer.
+
 ## v2.23 – 2026-12-25
 
 First public release.
